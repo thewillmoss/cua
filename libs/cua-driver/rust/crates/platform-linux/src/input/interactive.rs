@@ -53,6 +53,7 @@ struct State {
     held_keys: HashSet<String>,
     held_native_keys: HashSet<u8>,
     legacy_failure: Option<String>,
+    cleanup_only: bool,
     held_buttons: HashSet<u8>,
     last_point: (i32, i32),
     scroll_residual_x: f64,
@@ -120,6 +121,7 @@ impl InteractiveInputSession {
                 held_keys: HashSet::new(),
                 held_native_keys: HashSet::new(),
                 legacy_failure: None,
+                cleanup_only: false,
                 held_buttons: HashSet::new(),
                 last_point: (0, 0),
                 scroll_residual_x: 0.0,
@@ -163,6 +165,9 @@ impl InteractiveInputSession {
         let through = validate_batch(batch)?;
         let mut guard = self.state.lock().unwrap();
         let state = guard.as_mut().ok_or(InteractiveInputError::Closed)?;
+        if state.cleanup_only {
+            return Err(InteractiveInputError::Closed);
+        }
         self.prepare(state).map_err(native)?;
         for event in &batch.events {
             if let Err(error) = self.dispatch_event(state, event) {
@@ -200,6 +205,9 @@ impl InteractiveInputSession {
             .lock()
             .map_err(|_| InteractiveInputError::Native("input state mutex poisoned".into()))?;
         let state = locked.as_mut().ok_or(InteractiveInputError::Closed)?;
+        if state.cleanup_only {
+            return Err(InteractiveInputError::Closed);
+        }
         // A granted lease never silently reactivates a window after focus loss.
         if let Some(window) = self.config.window {
             if x::active_window(&state.conn, state.root) != Some(window) {
@@ -445,85 +453,70 @@ impl InteractiveInputSession {
         }
     }
 
-    /// Release held native state and remove the backend under the same mutex.
-    /// Attempt all releases even after a failure, but never fabricate success.
+    /// Stop dispatch and retain the native connection for checked cleanup retry.
+    /// Only complete checked releases plus synchronization dispose the state.
     pub fn release_all_checked(&self) -> Result<CheckedInputCleanup, InteractiveInputError> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| InteractiveInputError::Native("input state mutex poisoned".into()))?;
-        let mut state = guard.take().ok_or(InteractiveInputError::Closed)?;
-        let mut failure = state.legacy_failure.take().map(|message| {
+        let state = guard.as_mut().ok_or(InteractiveInputError::Closed)?;
+        state.cleanup_only = true;
+        let mut failure = state.legacy_failure.as_ref().map(|message| {
             InteractiveInputError::Native(format!(
                 "legacy input left uncertain native state: {message}"
             ))
         });
-        // Raw codes include partially delivered chords and text taps.
-        let mut codes = std::mem::take(&mut state.held_native_keys);
-        for key in std::mem::take(&mut state.held_keys) {
+        // Preserve unresolved legacy names; known codes join raw partial edges.
+        for key in state.held_keys.clone() {
             match x::key_code(&state.keymap, &key) {
                 Ok((code, _)) => {
-                    codes.insert(code);
+                    state.held_native_keys.insert(code);
+                    state.held_keys.remove(&key);
                 }
                 Err(error) => {
                     failure.get_or_insert(native(error));
                 }
             }
         }
-        let buttons = std::mem::take(&mut state.held_buttons);
+        // Background Xlib button helpers cannot establish checked release
+        // evidence. Keep the session quarantined without changing its tracking.
+        if !self.is_foreground() {
+            return Err(InteractiveInputError::Native(
+                "checked background input cleanup is unsupported".into(),
+            ));
+        }
         struct Cleanup<'a> {
-            session: &'a InteractiveInputSession,
-            state: &'a mut State,
+            conn: &'a RustConnection,
+            root: Window,
         }
         impl NativeCleanupBackend<TargetedInputError> for Cleanup<'_> {
             fn release_key(&mut self, code: u8) -> Result<(), TargetedInputError> {
-                if self.session.is_foreground() {
-                    x::fake_key(&self.state.conn, false, code, self.state.root)
-                } else {
-                    self.session.window().and_then(|window| {
-                        x::background_key_event(
-                            &self.state.conn,
-                            self.state.root,
-                            window,
-                            code,
-                            false,
-                        )
-                    })
-                }
+                x::fake_key(self.conn, false, code, self.root)
             }
             fn release_button(&mut self, button: u8) -> Result<(), TargetedInputError> {
-                if self.session.is_foreground() {
-                    x::fake_button(&self.state.conn, false, button, self.state.root)
-                } else {
-                    let (px, py) = self.state.last_point;
-                    self.session.button_edge(self.state, px, py, button, false)
-                }
+                x::fake_button(self.conn, false, button, self.root)
             }
             fn synchronize(&mut self) -> Result<(), TargetedInputError> {
-                x::sync(&self.state.conn)
+                x::sync(self.conn)
             }
         }
         let receipt = checked_native_cleanup(
             &mut Cleanup {
-                session: self,
-                state: &mut state,
+                conn: &state.conn,
+                root: state.root,
             },
-            codes,
-            buttons,
+            &mut state.held_native_keys,
+            &mut state.held_buttons,
         );
-        if let Err(error) = &receipt {
-            failure.get_or_insert_with(|| InteractiveInputError::Native(error.to_string()));
-        }
-        if !self.is_foreground() {
-            // Legacy Xlib background-button helpers do not check native errors.
-            failure.get_or_insert(InteractiveInputError::Native(
-                "checked background input cleanup is unsupported".into(),
-            ));
-        }
         if let Some(error) = failure {
             return Err(error);
         }
-        receipt.map_err(native)
+        let receipt = receipt.map_err(native)?;
+        // All tracked releases are checked, and the backend mutex drained
+        // dispatch before cleanup. No failed attempt can make input reopenable.
+        guard.take();
+        Ok(receipt)
     }
 
     /// Legacy best-effort close. Owned input must use the checked method.

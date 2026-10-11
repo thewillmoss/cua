@@ -45,39 +45,51 @@ pub trait NativeCleanupBackend<E> {
     fn synchronize(&mut self) -> Result<(), E>;
 }
 
+/// Preserve failed edges for retry. Even checked releases remain uncertain
+/// when synchronization fails, so that attempt cannot discard held tracking.
 pub fn checked_native_cleanup<E>(
     backend: &mut dyn NativeCleanupBackend<E>,
-    keys: impl IntoIterator<Item = u8>,
-    buttons: impl IntoIterator<Item = u8>,
+    keys: &mut HashSet<u8>,
+    buttons: &mut HashSet<u8>,
 ) -> Result<CheckedInputCleanup, E> {
     let mut first_error = None;
-    let mut released_keys = 0;
-    let mut released_buttons = 0;
-    for key in keys {
+    let mut released_keys = Vec::new();
+    let mut released_buttons = Vec::new();
+    for key in keys.iter().copied() {
         match backend.release_key(key) {
-            Ok(()) => released_keys += 1,
+            Ok(()) => released_keys.push(key),
             Err(error) => {
                 first_error.get_or_insert(error);
             }
         }
     }
-    for button in buttons {
+    for button in buttons.iter().copied() {
         match backend.release_button(button) {
-            Ok(()) => released_buttons += 1,
+            Ok(()) => released_buttons.push(button),
             Err(error) => {
                 first_error.get_or_insert(error);
             }
         }
     }
-    if let Err(error) = backend.synchronize() {
-        first_error.get_or_insert(error);
+    match backend.synchronize() {
+        Ok(()) => {
+            for key in &released_keys {
+                keys.remove(key);
+            }
+            for button in &released_buttons {
+                buttons.remove(button);
+            }
+        }
+        Err(error) => {
+            first_error.get_or_insert(error);
+        }
     }
     if let Some(error) = first_error {
         return Err(error);
     }
     Ok(CheckedInputCleanup {
-        released_keys,
-        released_buttons,
+        released_keys: released_keys.len(),
+        released_buttons: released_buttons.len(),
         drained: true,
         synchronized: true,
     })
@@ -119,9 +131,31 @@ mod tests {
             failed_key: Some(1),
             failed_sync: false,
         };
-        let error = checked_native_cleanup(&mut backend, [1, 2], [3]).unwrap_err();
+        let mut keys = HashSet::from([1, 2]);
+        let mut buttons = HashSet::from([3]);
+        let error = checked_native_cleanup(&mut backend, &mut keys, &mut buttons).unwrap_err();
         assert_eq!(error, "key refused");
-        assert_eq!(backend.calls, ["key:1", "key:2", "button:3", "sync"]);
+        assert_eq!(keys, HashSet::from([1]));
+        assert!(buttons.is_empty());
+        assert_eq!(backend.calls.last().unwrap(), "sync");
+        assert_eq!(backend.calls.len(), 4);
+        assert!(backend.calls.contains(&"key:1".into()));
+        assert!(backend.calls.contains(&"key:2".into()));
+        assert!(backend.calls.contains(&"button:3".into()));
+        // Retry must perform actual remaining releases and a new checked sync.
+        backend.calls.clear();
+        backend.failed_key = None;
+        assert_eq!(
+            checked_native_cleanup(&mut backend, &mut keys, &mut buttons).unwrap(),
+            CheckedInputCleanup {
+                released_keys: 1,
+                released_buttons: 0,
+                drained: true,
+                synchronized: true,
+            }
+        );
+        assert_eq!(backend.calls, ["key:1", "sync"]);
+        assert!(keys.is_empty());
     }
 
     #[test]
@@ -131,11 +165,16 @@ mod tests {
             failed_key: None,
             failed_sync: true,
         };
-        let error = checked_native_cleanup(&mut backend, [1], [2]).unwrap_err();
+        let mut keys = HashSet::from([1]);
+        let mut buttons = HashSet::from([2]);
+        let error = checked_native_cleanup(&mut backend, &mut keys, &mut buttons).unwrap_err();
         assert_eq!(error, "sync refused");
+        assert_eq!(keys, HashSet::from([1]));
+        assert_eq!(buttons, HashSet::from([2]));
+        backend.calls.clear();
         backend.failed_sync = false;
         assert_eq!(
-            checked_native_cleanup(&mut backend, [1], [2]).unwrap(),
+            checked_native_cleanup(&mut backend, &mut keys, &mut buttons).unwrap(),
             CheckedInputCleanup {
                 released_keys: 1,
                 released_buttons: 1,
@@ -143,6 +182,44 @@ mod tests {
                 synchronized: true,
             }
         );
+        assert_eq!(backend.calls, ["key:1", "button:2", "sync"]);
+        assert!(keys.is_empty());
+        assert!(buttons.is_empty());
+    }
+
+    #[test]
+    fn successful_retry_never_discards_failed_edges_before_sync() {
+        let mut backend = CleanupProbe {
+            calls: vec![],
+            failed_key: Some(1),
+            failed_sync: true,
+        };
+        let mut keys = HashSet::from([1, 2]);
+        let mut buttons = HashSet::from([3]);
+        assert_eq!(
+            checked_native_cleanup(&mut backend, &mut keys, &mut buttons).unwrap_err(),
+            "key refused"
+        );
+        assert_eq!(keys, HashSet::from([1, 2]));
+        assert_eq!(buttons, HashSet::from([3]));
+        backend.failed_key = None;
+        assert_eq!(
+            checked_native_cleanup(&mut backend, &mut keys, &mut buttons).unwrap_err(),
+            "sync refused"
+        );
+        assert_eq!(keys, HashSet::from([1, 2]));
+        assert_eq!(buttons, HashSet::from([3]));
+        backend.failed_sync = false;
+        backend.calls.clear();
+        assert!(
+            checked_native_cleanup(&mut backend, &mut keys, &mut buttons)
+                .unwrap()
+                .synchronized
+        );
+        assert_eq!(backend.calls.len(), 4);
+        assert_eq!(backend.calls.last().unwrap(), "sync");
+        assert!(keys.is_empty());
+        assert!(buttons.is_empty());
     }
 
     struct GenerationProbe(std::cell::Cell<bool>);
