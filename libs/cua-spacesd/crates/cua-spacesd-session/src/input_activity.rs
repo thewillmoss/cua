@@ -595,7 +595,7 @@ mod tests {
             assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
             assert_eq!(a.authority.generation().unwrap(), fenced);
             assert_eq!(guard.check_event().unwrap_err(), AuthorityError::Unknown);
-            assert!(a.announce("agent").acquire().await.is_err());
+            assert!(a.announce("agent").check_admission().is_err());
             assert_eq!(
                 a.cleanup_generation(lease.generation, successful_cleanup)
                     .await
