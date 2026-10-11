@@ -254,6 +254,7 @@ impl NativeInputAuthority {
         let now = self.clock.now();
         self.validate_proof(&proof, now)?;
         let owner = self.verifier.verify_active(&proof, now.unix_ms)?;
+        self.validate_proof(&proof, self.clock.now())?;
         if owner.owner.is_empty() || owner.session.is_empty() {
             return Err(AuthorityError::AuthenticationRequired);
         }
@@ -291,7 +292,9 @@ impl NativeInputAuthority {
         if self.verifier.verify_active(&session.proof, now.unix_ms)? != session.owner {
             return Err(AuthorityError::NotOwner);
         }
-        Ok(())
+        // A verifier may block; its entry timestamp cannot authorize work at
+        // return. This local check does not invoke the verifier under state.
+        self.validate_proof(&session.proof, self.clock.now())
     }
     /// Atomic take never replaces an existing lease or implicitly stops work.
     /// Exact retries of the same request return the original live receipt.
@@ -307,6 +310,8 @@ impl NativeInputAuthority {
             return Err(AuthorityError::InvalidBinding);
         }
         let mut state = self.state.lock().map_err(|_| AuthorityError::Poisoned)?;
+        let now = self.clock.now();
+        self.validate_proof(&session.proof, now)?;
         if let Phase::Exclusive(lease) = &state.phase {
             if lease.request == request
                 && lease.session.owner == session.owner
@@ -339,6 +344,8 @@ impl NativeInputAuthority {
         if state.consumed_nonces.contains(&nonce) {
             return Err(AuthorityError::AuthenticationRequired);
         }
+        let now = self.clock.now();
+        self.validate_proof(&session.proof, now)?;
         state.consumed_nonces.insert(nonce);
         state.generation = state
             .generation
@@ -383,6 +390,8 @@ impl NativeInputAuthority {
         let now = self.clock.now();
         self.authenticate(session, now)?;
         let mut state = self.state.lock().map_err(|_| AuthorityError::Poisoned)?;
+        let now = self.clock.now();
+        self.validate_proof(&session.proof, now)?;
         let nonce = (
             session.owner.owner.clone(),
             session.owner.session.clone(),
@@ -404,6 +413,9 @@ impl NativeInputAuthority {
         if lease.session.proof.nonce == session.proof.nonce {
             return Err(AuthorityError::AuthenticationRequired);
         }
+        let now = self.clock.now();
+        self.validate_proof(&session.proof, now)?;
+        Self::live(lease, now)?;
         let deadline = now
             .unix_ms
             .saturating_add(MAX_LEASE_MS)
@@ -496,6 +508,7 @@ impl NativeInputAuthority {
             Phase::Exclusive(lease) => {
                 Self::live(lease, now)?;
                 let session = session.ok_or(AuthorityError::NotOwner)?;
+                self.validate_proof(&session.proof, now)?;
                 if generation != Some(lease.receipt.generation) {
                     return Err(AuthorityError::StaleGeneration);
                 }
@@ -520,6 +533,7 @@ impl NativeInputAuthority {
     ) -> Result<CleanupTicket, AuthorityError> {
         self.authenticate(session, self.clock.now())?;
         let mut state = self.state.lock().map_err(|_| AuthorityError::Poisoned)?;
+        self.validate_proof(&session.proof, self.clock.now())?;
         if state.generation != expected_generation {
             return Err(AuthorityError::StaleGeneration);
         }
@@ -699,6 +713,8 @@ mod tests {
     struct FixtureVerifier {
         active: AtomicBool,
         calls: AtomicU64,
+        clock: Arc<FixtureClock>,
+        advance_to: AtomicU64,
     }
     impl SessionVerifier for FixtureVerifier {
         fn verify_active(
@@ -707,6 +723,10 @@ mod tests {
             _: u64,
         ) -> Result<OwnerSession, AuthorityError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let advance_to = self.advance_to.load(Ordering::SeqCst);
+            if advance_to != 0 {
+                self.clock.unix.store(advance_to, Ordering::SeqCst);
+            }
             // Public dummy fixture bytes; no keys or real authentication.
             if !self.active.load(Ordering::SeqCst)
                 || (proof.evidence != b"fixture-only" && proof.evidence != b"fixture-other-owner")
@@ -736,6 +756,8 @@ mod tests {
         let verifier = Arc::new(FixtureVerifier {
             active: AtomicBool::new(true),
             calls: AtomicU64::new(0),
+            clock: clock.clone(),
+            advance_to: AtomicU64::new(0),
         });
         let authority = NativeInputAuthority::enabled(
             GuestIdentity {
@@ -1116,5 +1138,85 @@ mod tests {
                 .unwrap_err(),
             AuthorityError::AuthenticationRequired
         );
+    }
+    #[test]
+    fn slow_verifier_cannot_mint_take_or_verified_session_after_expiry_or_cutoff() {
+        for cutoff in [false, true] {
+            let (a, c, v) = fixture();
+            cleaned(&a);
+            let p = proof(&a, &c, "media", "n");
+            let expiry = p.expires_unix_ms;
+            let owner = a.verify_session(p.clone()).unwrap();
+            v.advance_to.store(
+                if cutoff {
+                    PILOT_CUTOFF_UNIX_SECONDS * 1000
+                } else {
+                    expiry
+                },
+                Ordering::SeqCst,
+            );
+            let expected = if cutoff {
+                AuthorityError::Cutoff
+            } else {
+                AuthorityError::Expired
+            };
+            assert_eq!(a.take(&owner, 1, "take").unwrap_err(), expected);
+            let state = a.state.lock().unwrap();
+            assert!(matches!(state.phase, Phase::Idle));
+            assert_eq!(state.generation, 1);
+            assert!(state.consumed_nonces.is_empty());
+            drop(state);
+            c.unix.store(expiry - 30_000, Ordering::SeqCst);
+            assert_eq!(a.verify_session(p).unwrap_err(), expected);
+        }
+    }
+    #[test]
+    fn slow_verifier_cannot_renew_or_dispatch_after_proof_expiry_or_cutoff() {
+        for cutoff in [false, true] {
+            let (a, c, v) = fixture();
+            cleaned(&a);
+            let mut p = proof(&a, &c, "media", "initial");
+            p.expires_unix_ms = c.now().unix_ms + 2000;
+            let owner = a.verify_session(p.clone()).unwrap();
+            let first = a.take(&owner, 1, "take").unwrap();
+            let permit = a
+                .reserve_owner(&owner, first.generation)
+                .unwrap()
+                .into_permit()
+                .unwrap();
+            let mut fresh_proof = proof(&a, &c, "media", "fresh");
+            fresh_proof.expires_unix_ms = p.expires_unix_ms;
+            let fresh = a.verify_session(fresh_proof).unwrap();
+            v.advance_to.store(
+                if cutoff {
+                    PILOT_CUTOFF_UNIX_SECONDS * 1000
+                } else {
+                    p.expires_unix_ms
+                },
+                Ordering::SeqCst,
+            );
+            let expected = if cutoff {
+                AuthorityError::Cutoff
+            } else {
+                AuthorityError::Expired
+            };
+            assert_eq!(a.renew(&fresh, first.generation).unwrap_err(), expected);
+            let state = a.state.lock().unwrap();
+            let Phase::Exclusive(lease) = &state.phase else {
+                panic!("renew changed phase");
+            };
+            assert_eq!(lease.receipt, first);
+            assert_eq!(lease.session.proof.nonce, "initial");
+            assert_eq!(state.consumed_nonces.len(), 1);
+            drop(state);
+            c.unix.store(p.expires_unix_ms - 2000, Ordering::SeqCst);
+            let invoked = AtomicBool::new(false);
+            let result = permit.with_event(|| {
+                invoked.store(true, Ordering::SeqCst);
+                Ok::<_, ()>(())
+            });
+            assert!(matches!(result, Err(PermitEventError::Authority(error)) if error == expected));
+            assert!(!invoked.load(Ordering::SeqCst));
+        }
     }
 }
