@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cua_spacesd_provider_api::input_authority::{
-    AdmissionKind, AuthorityError, CleanupReceipt, InputDispatchPermit, InputReservation,
-    NativeInputAuthority, VerifiedSession,
+    AdmissionKind, AuthorityError, CleanupReceipt, CleanupTicket, InputDispatchPermit,
+    InputReservation, NativeInputAuthority, VerifiedSession,
 };
 use cua_spacesd_provider_api::{CheckedInputCleanup, ProviderError};
 use tokio::sync::OwnedMutexGuard;
@@ -101,6 +101,32 @@ impl InputActivity {
         F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
     {
         let ticket = self.authority.begin_cleanup()?;
+        self.drain_cleanup(ticket, cleanup).await
+    }
+
+    /// Exact typed owner release; stale session/generation/media binding cannot
+    /// fence a replacement lease. Trusted server revoke uses cleanup instead.
+    pub async fn release<F>(
+        &self,
+        session: &VerifiedSession,
+        generation: u64,
+        cleanup: F,
+    ) -> Result<CleanupReceipt, AuthorityError>
+    where
+        F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
+    {
+        let ticket = self.authority.begin_release(session, generation)?;
+        self.drain_cleanup(ticket, cleanup).await
+    }
+
+    async fn drain_cleanup<F>(
+        &self,
+        ticket: CleanupTicket,
+        cleanup: F,
+    ) -> Result<CleanupReceipt, AuthorityError>
+    where
+        F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
+    {
         let _execution = self.lock.clone().lock_owned().await;
         self.authority.complete_cleanup(ticket, cleanup())
     }
@@ -110,6 +136,30 @@ impl InputActivity {
         F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
     {
         let ticket = self.authority.begin_cleanup()?;
+        self.drain_cleanup_blocking(ticket, cleanup)
+    }
+
+    pub fn release_blocking<F>(
+        &self,
+        session: &VerifiedSession,
+        generation: u64,
+        cleanup: F,
+    ) -> Result<CleanupReceipt, AuthorityError>
+    where
+        F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
+    {
+        let ticket = self.authority.begin_release(session, generation)?;
+        self.drain_cleanup_blocking(ticket, cleanup)
+    }
+
+    fn drain_cleanup_blocking<F>(
+        &self,
+        ticket: CleanupTicket,
+        cleanup: F,
+    ) -> Result<CleanupReceipt, AuthorityError>
+    where
+        F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
+    {
         let _execution = self.lock.clone().blocking_lock_owned();
         self.authority.complete_cleanup(ticket, cleanup())
     }
