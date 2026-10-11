@@ -114,6 +114,7 @@ pub enum TransportError {
     InvalidBinding,
     UnknownHandle,
     DuplicateOperation,
+    InFlight,
     Sequence,
     Capacity,
     Poisoned,
@@ -315,6 +316,7 @@ struct Entry {
     native: Arc<dyn InteractiveInputLease>,
     next_sequence: u64,
     closed: bool,
+    in_flight: bool,
     operations: BTreeSet<String>,
 }
 #[derive(Default)]
@@ -402,6 +404,7 @@ impl NativeInputTransport {
                     native,
                     next_sequence: 1,
                     closed: false,
+                    in_flight: false,
                     operations: BTreeSet::new(),
                 };
                 self.ledger
@@ -456,7 +459,10 @@ impl NativeInputTransport {
                         receipt.through_sequence = Some(outcome.through_sequence);
                         receipt.event_count = outcome.event_count;
                         return match self.issuer.issue(receipt) {
-                            Ok(signed) => Ok(signed),
+                            Ok(signed) => {
+                                self.finish(&handle)?;
+                                Ok(signed)
+                            }
                             Err(error) => {
                                 self.close(&handle)?;
                                 let _ = self
@@ -520,6 +526,17 @@ impl NativeInputTransport {
             }
         }
     }
+    fn finish(&self, handle: &str) -> Result<(), TransportError> {
+        let mut ledger = self.ledger.lock().map_err(|_| TransportError::Poisoned)?;
+        let entry = ledger
+            .entries
+            .get_mut(handle)
+            .ok_or(TransportError::UnknownHandle)?;
+        if !entry.closed {
+            entry.in_flight = false;
+        }
+        Ok(())
+    }
     fn close(&self, handle: &str) -> Result<(), TransportError> {
         self.ledger
             .lock()
@@ -569,6 +586,12 @@ impl NativeInputTransport {
         if entry.operations.contains(op_id) {
             return Err(TransportError::DuplicateOperation);
         }
+        // Only one operation may reserve a handle until its authenticated
+        // result is known. Reservation order cannot race execution-lock order.
+        // Cancellation or failed admission intentionally leaves this latched.
+        if entry.in_flight {
+            return Err(TransportError::InFlight);
+        }
         if entry.operations.len() >= MAX_OPERATIONS {
             return Err(TransportError::Capacity);
         }
@@ -587,6 +610,7 @@ impl NativeInputTransport {
         }
         // Burn the opID before native delivery: an uncertain/lost ack never
         // authorizes duplicate injection. Retain no text, events or payload hash.
+        entry.in_flight = true;
         entry.operations.insert(op_id.to_owned());
         // Use the freshly verified proof for every batch and every native event.
         entry.session = session;
@@ -977,5 +1001,94 @@ mod tests {
         assert_eq!(native.cleanups.load(Ordering::SeqCst), 1);
         assert_eq!(receipt.claims.generation, 3);
         assert!(receipt.claims.available && receipt.claims.drained && receipt.claims.synchronized);
+    }
+    #[tokio::test]
+    async fn second_sequence_cannot_overtake_reserved_waiting_dispatch() {
+        let (transport, native, _) = fixture(Arc::new(FixtureIssuer)).await;
+        send(&transport, take()).await.unwrap();
+        let transport = Arc::new(transport);
+        let session = transport
+            .activity
+            .authority()
+            .verify_session(
+                serde_json::from_value::<ProofFrame>(proof())
+                    .unwrap()
+                    .into_proof()
+                    .unwrap(),
+            )
+            .unwrap();
+        // Use the real public execution lock to pause seq1 after reservation,
+        // before native execution; there is no shipped test hook or injector.
+        let blocker = transport
+            .activity
+            .announce_verified("fixture-owner", &session, 2)
+            .acquire()
+            .await
+            .unwrap();
+        let first_transport = transport.clone();
+        let first =
+            tokio::spawn(async move { send(&first_transport, input(1, "waiting-first")).await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while transport.activity.pending() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            error(send(&transport, input(2, "second")).await),
+            TransportError::InFlight
+        );
+        assert!(native.events.lock().unwrap().is_empty());
+        drop(blocker);
+        first.await.unwrap().unwrap();
+        send(&transport, input(2, "second")).await.unwrap();
+        assert_eq!(native.events.lock().unwrap().len(), 2);
+    }
+    #[tokio::test]
+    async fn canceled_reserved_dispatch_stays_inflight_and_cannot_retry() {
+        let (transport, native, _) = fixture(Arc::new(FixtureIssuer)).await;
+        send(&transport, take()).await.unwrap();
+        let transport = Arc::new(transport);
+        let session = transport
+            .activity
+            .authority()
+            .verify_session(
+                serde_json::from_value::<ProofFrame>(proof())
+                    .unwrap()
+                    .into_proof()
+                    .unwrap(),
+            )
+            .unwrap();
+        let blocker = transport
+            .activity
+            .announce_verified("fixture-owner", &session, 2)
+            .acquire()
+            .await
+            .unwrap();
+        let first_transport = transport.clone();
+        let first = tokio::spawn(async move { send(&first_transport, input(1, "canceled")).await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while transport.activity.pending() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        first.abort();
+        match first.await {
+            Err(error) => assert!(error.is_cancelled()),
+            Ok(_) => panic!("reserved dispatch must have been canceled"),
+        }
+        drop(blocker);
+        assert_eq!(
+            error(send(&transport, input(1, "canceled")).await),
+            TransportError::DuplicateOperation
+        );
+        assert_eq!(
+            error(send(&transport, input(2, "successor")).await),
+            TransportError::InFlight
+        );
+        assert!(native.events.lock().unwrap().is_empty());
     }
 }
