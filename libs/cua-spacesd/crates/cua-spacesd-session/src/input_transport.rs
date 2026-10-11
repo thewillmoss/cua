@@ -848,13 +848,15 @@ impl NativeInputTransport {
                 validate_header(version, &op_id)?;
                 let entry = self.reserve(proof, &handle, generation, &op_id, None)?;
                 self.close(&handle)?;
-                let mut result = self
+                let mut result = match self
                     .activity
-                    .release(&entry.session, generation, || {
-                        entry.native.release_all_checked()
-                    })
-                    .await;
-                self.record_cleanup(&handle, generation, &result)?;
+                    .authority()
+                    .begin_release(&entry.session, generation)
+                {
+                    Ok(ticket) => self.drain_selected_cleanup(&handle, &entry, ticket).await,
+                    Err(error) => Err(error),
+                };
+                self.record_cleanup(&handle, &result)?;
                 if matches!(result,Err(error) if error != AuthorityError::CleanupFailed) {
                     // Selection already authenticated this exact sealed owner
                     // and generation. If auth expires between selection and
@@ -889,18 +891,39 @@ impl NativeInputTransport {
         entry: &Entry,
         generation: u64,
     ) -> Result<cua_spacesd_provider_api::input_authority::CleanupReceipt, AuthorityError> {
-        let result = self
+        let ticket = self
             .activity
-            .cleanup_generation(generation, || entry.native.release_all_checked())
-            .await;
-        self.record_cleanup(handle, generation, &result)
+            .authority()
+            .begin_cleanup_generation(generation)?;
+        let result = self.drain_selected_cleanup(handle, entry, ticket).await;
+        self.record_cleanup(handle, &result)
             .map_err(|_| AuthorityError::Poisoned)?;
         result
+    }
+    async fn drain_selected_cleanup(
+        &self,
+        handle: &str,
+        entry: &Entry,
+        ticket: cua_spacesd_provider_api::input_authority::CleanupTicket,
+    ) -> Result<cua_spacesd_provider_api::input_authority::CleanupReceipt, AuthorityError> {
+        // No await between authoritative fencing and ledger cursor publication.
+        // Cancellation leaves Unknown at precisely this ticket's generation,
+        // so trusted retry never reads or guesses a successor's generation.
+        {
+            let mut ledger = self.ledger.lock().map_err(|_| AuthorityError::Poisoned)?;
+            let current = ledger
+                .entries
+                .get_mut(handle)
+                .ok_or(AuthorityError::Unknown)?;
+            current.cleanup_generation = ticket.generation();
+        }
+        self.activity
+            .drain_cleanup(ticket, || entry.native.release_all_checked())
+            .await
     }
     fn record_cleanup(
         &self,
         handle: &str,
-        generation: u64,
         result: &Result<cua_spacesd_provider_api::input_authority::CleanupReceipt, AuthorityError>,
     ) -> Result<(), TransportError> {
         let mut ledger = self.ledger.lock().map_err(|_| TransportError::Poisoned)?;
@@ -913,10 +936,8 @@ impl NativeInputTransport {
                 entry.cleanup_complete = true;
                 entry.cleanup_generation = cleanup.generation;
             }
-            Err(AuthorityError::CleanupFailed) => {
-                entry.cleanup_generation =
-                    generation.checked_add(1).ok_or(TransportError::Sequence)?;
-            }
+            // Actual ticket generation was published before drain. An older
+            // failed attempt must never overwrite a newer retry's cursor.
             Err(_) => {}
         }
         Ok(())
@@ -2038,5 +2059,112 @@ mod tests {
         assert_eq!(native.held_keys.load(Ordering::SeqCst), 0);
         assert_eq!(native.cleanups.load(Ordering::SeqCst), 2);
         assert!(transport.ledger.lock().unwrap().entries["native-1"].cleanup_complete);
+    }
+    #[tokio::test]
+    async fn canceled_transport_cleanup_lock_wait_recovers_via_trusted_callback() {
+        for owner_release in [true, false] {
+            let (transport, native, _) = fixture(Arc::new(FixtureIssuer)).await;
+            send(&transport, take()).await.unwrap();
+            let mut frame = input(1, "held-key-cancel");
+            frame["batch"]["events"] =
+                json!([{"kind":"key","key":"Enter","state":"down","modifiers":[],"repeat":false}]);
+            send(&transport, frame).await.unwrap();
+            assert_eq!(native.held_keys.load(Ordering::SeqCst), 1);
+            let transport = Arc::new(transport);
+            let session = transport
+                .activity
+                .authority()
+                .verify_session(
+                    serde_json::from_value::<ProofFrame>(proof())
+                        .unwrap()
+                        .into_proof()
+                        .unwrap(),
+                )
+                .unwrap();
+            let blocker = transport
+                .activity
+                .announce_verified("fixture-owner", &session, 2)
+                .acquire()
+                .await
+                .unwrap();
+            let selected = transport.clone();
+            let task = tokio::spawn(async move {
+                if owner_release {
+                    send(&selected, release(2)).await.map(Some)
+                } else {
+                    let expected = expected_dispatch();
+                    selected
+                        .revoke_from_trusted_callback(
+                            TrustedSessionRevocation::from_trusted_auth_callback(
+                                expected.owner,
+                                expected.binding,
+                                2,
+                            ),
+                            "canceled-revoke",
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while transport.activity.authority().generation().unwrap() == 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!task.is_finished());
+            assert_eq!(blocker.check_event().unwrap_err(), AuthorityError::Revoking);
+            task.abort();
+            assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+            assert_eq!(transport.activity.authority().generation().unwrap(), 3);
+            assert_eq!(blocker.check_event().unwrap_err(), AuthorityError::Unknown);
+            assert_eq!(native.cleanups.load(Ordering::SeqCst), 0);
+            assert_eq!(native.held_keys.load(Ordering::SeqCst), 1);
+            {
+                let ledger = transport.ledger.lock().unwrap();
+                let entry = &ledger.entries["native-1"];
+                assert!(entry.closed && !entry.cleanup_complete);
+                assert_eq!(entry.cleanup_generation, 3);
+            }
+            drop(blocker);
+            let expected = expected_dispatch();
+            let recovered = transport
+                .revoke_from_trusted_callback(
+                    TrustedSessionRevocation::from_trusted_auth_callback(
+                        expected.owner,
+                        expected.binding,
+                        2,
+                    ),
+                    "recovered-after-cancel",
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(recovered.claims.outcome, ReceiptOutcome::Released);
+            assert_eq!(recovered.claims.generation, 4);
+            assert!(recovered.claims.available && recovered.claims.synchronized);
+            assert_eq!(native.held_keys.load(Ordering::SeqCst), 0);
+            assert_eq!(native.cleanups.load(Ordering::SeqCst), 1);
+        }
+    }
+    #[tokio::test]
+    async fn late_failed_cleanup_record_cannot_regress_published_retry_cursor() {
+        let (transport, _, _) = fixture(Arc::new(FixtureIssuer)).await;
+        send(&transport, take()).await.unwrap();
+        transport.close("native-1").unwrap();
+        transport
+            .ledger
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut("native-1")
+            .unwrap()
+            .cleanup_generation = 4;
+        transport
+            .record_cleanup("native-1", &Err(AuthorityError::CleanupFailed))
+            .unwrap();
+        let ledger = transport.ledger.lock().unwrap();
+        assert_eq!(ledger.entries["native-1"].cleanup_generation, 4);
+        assert!(!ledger.entries["native-1"].cleanup_complete);
     }
 }

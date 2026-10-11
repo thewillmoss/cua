@@ -204,7 +204,7 @@ pub struct NativeInputAuthority {
     audience: String,
     verifier: Arc<dyn SessionVerifier>,
     clock: Arc<dyn AuthorityClock>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 impl fmt::Debug for NativeInputAuthority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -241,13 +241,13 @@ impl NativeInputAuthority {
             audience,
             verifier,
             clock,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 phase,
                 generation: 0,
                 next_admission: 0,
                 admissions: BTreeMap::new(),
                 consumed_nonces: BTreeSet::new(),
-            }),
+            })),
         }
     }
     /// Explicit trusted configuration; enabled instances restart Unknown. Only
@@ -574,6 +574,8 @@ impl NativeInputAuthority {
             issuer: self.issuer,
             generation: state.generation,
             disabled: false,
+            state: self.state.clone(),
+            pending: true,
         })
     }
 
@@ -586,6 +588,8 @@ impl NativeInputAuthority {
                 issuer: self.issuer,
                 generation: state.generation,
                 disabled: true,
+                state: self.state.clone(),
+                pending: false,
             });
         }
         if matches!(state.phase, Phase::Revoking) {
@@ -600,6 +604,8 @@ impl NativeInputAuthority {
             issuer: self.issuer,
             generation: state.generation,
             disabled: false,
+            state: self.state.clone(),
+            pending: true,
         })
     }
     /// Trusted logout/error/watchdog cleanup bound to the affected generation.
@@ -624,6 +630,8 @@ impl NativeInputAuthority {
             issuer: self.issuer,
             generation: state.generation,
             disabled: false,
+            state: self.state.clone(),
+            pending: true,
         })
     }
 
@@ -632,7 +640,7 @@ impl NativeInputAuthority {
     /// authority. Unsigned receipts need authenticated signing for remote use.
     pub fn complete_cleanup(
         &self,
-        ticket: CleanupTicket,
+        mut ticket: CleanupTicket,
         native: Result<crate::CheckedInputCleanup, crate::ProviderError>,
     ) -> Result<CleanupReceipt, AuthorityError> {
         let mut state = self.state.lock().map_err(|_| AuthorityError::Poisoned)?;
@@ -648,6 +656,7 @@ impl NativeInputAuthority {
         if !matches!(state.phase, Phase::Revoking) {
             return Err(AuthorityError::Unknown);
         }
+        ticket.pending = false;
         let success =
             native.is_ok_and(|r| r.drained && r.synchronized) && state.admissions.is_empty();
         state.phase = if success { Phase::Idle } else { Phase::Unknown };
@@ -671,6 +680,29 @@ pub struct CleanupTicket {
     issuer: u64,
     generation: u64,
     disabled: bool,
+    state: Arc<Mutex<State>>,
+    pending: bool,
+}
+impl CleanupTicket {
+    /// Exact already-fenced generation for trusted cleanup bookkeeping.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+impl Drop for CleanupTicket {
+    fn drop(&mut self) {
+        if !self.pending || self.disabled {
+            return;
+        }
+        // Cancellation or panic must not certify native cleanup. Preserve the
+        // fenced generation, but make exact-generation trusted retry possible.
+        // A stale ticket can never invalidate a successor's ownership.
+        if let Ok(mut state) = self.state.lock() {
+            if state.generation == self.generation && matches!(state.phase, Phase::Revoking) {
+                state.phase = Phase::Unknown;
+            }
+        }
+    }
 }
 #[derive(Debug)]
 pub struct InputReservation {
@@ -1265,5 +1297,33 @@ mod tests {
             assert!(matches!(result, Err(PermitEventError::Authority(error)) if error == expected));
             assert!(!invoked.load(Ordering::SeqCst));
         }
+    }
+    #[test]
+    fn dropped_cleanup_ticket_preserves_fence_and_recovers_only_exact_generation() {
+        let (a, clock, _) = fixture();
+        cleaned(&a);
+        let session = a
+            .verify_session(proof(&a, &clock, "media", "cancel"))
+            .unwrap();
+        let lease = a.take(&session, a.generation().unwrap(), "take").unwrap();
+        let ticket = a.begin_release(&session, lease.generation).unwrap();
+        let fenced = a.generation().unwrap();
+        drop(ticket);
+        assert_eq!(a.generation().unwrap(), fenced);
+        assert_eq!(
+            a.reserve(AdmissionKind::NativeInput).unwrap_err(),
+            AuthorityError::Unknown
+        );
+        assert_eq!(
+            a.begin_cleanup_generation(lease.generation).unwrap_err(),
+            AuthorityError::StaleGeneration
+        );
+        let retry = a.begin_cleanup_generation(fenced).unwrap();
+        let next = a.generation().unwrap();
+        // Dropping a second attempt also leaves a recoverable Unknown fence.
+        drop(retry);
+        assert_eq!(a.generation().unwrap(), next);
+        cleaned(&a);
+        assert!(a.probes_allowed());
     }
 }

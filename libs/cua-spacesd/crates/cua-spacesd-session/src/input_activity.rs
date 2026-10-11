@@ -119,7 +119,7 @@ impl InputActivity {
         self.drain_cleanup(ticket, cleanup).await
     }
 
-    async fn drain_cleanup<F>(
+    pub(crate) async fn drain_cleanup<F>(
         &self,
         ticket: CleanupTicket,
         cleanup: F,
@@ -141,8 +141,7 @@ impl InputActivity {
         F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
     {
         let ticket = self.authority.begin_cleanup_generation(generation)?;
-        let _execution = self.lock.clone().lock_owned().await;
-        self.authority.complete_cleanup(ticket, cleanup())
+        self.drain_cleanup(ticket, cleanup).await
     }
 
     pub fn cleanup_blocking<F>(&self, cleanup: F) -> Result<CleanupReceipt, AuthorityError>
@@ -552,5 +551,63 @@ mod tests {
         assert_eq!(a.pending(), 0);
         let receipt = a.cleanup(successful_cleanup).await.unwrap();
         assert!(receipt.available);
+    }
+    #[tokio::test]
+    async fn cancelled_cleanup_lock_wait_keeps_fence_and_allows_scoped_retry() {
+        // Exercise owner Release, trusted generic cleanup, and scoped retry.
+        for path in 0..3 {
+            let (a, session) = enabled_fixture().await;
+            let lease = a.authority.take(&session, 1, "take").unwrap();
+            let guard = a
+                .announce_verified("owner", &session, lease.generation)
+                .acquire()
+                .await
+                .unwrap();
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let task_called = called.clone();
+            let task_activity = a.clone();
+            let task = tokio::spawn(async move {
+                let cleanup = || {
+                    task_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    successful_cleanup()
+                };
+                match path {
+                    0 => {
+                        task_activity
+                            .release(&session, lease.generation, cleanup)
+                            .await
+                    }
+                    1 => task_activity.cleanup(cleanup).await,
+                    _ => {
+                        task_activity
+                            .cleanup_generation(lease.generation, cleanup)
+                            .await
+                    }
+                }
+            });
+            tokio::task::yield_now().await;
+            let fenced = a.authority.generation().unwrap();
+            assert_eq!(fenced, lease.generation + 1);
+            assert_eq!(guard.check_event().unwrap_err(), AuthorityError::Revoking);
+            assert!(!task.is_finished());
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(a.authority.generation().unwrap(), fenced);
+            assert_eq!(guard.check_event().unwrap_err(), AuthorityError::Unknown);
+            assert!(a.announce("agent").acquire().await.is_err());
+            assert_eq!(
+                a.cleanup_generation(lease.generation, successful_cleanup)
+                    .await
+                    .unwrap_err(),
+                AuthorityError::StaleGeneration
+            );
+            drop(guard);
+            let receipt = a
+                .cleanup_generation(fenced, successful_cleanup)
+                .await
+                .unwrap();
+            assert!(receipt.available);
+        }
     }
 }
