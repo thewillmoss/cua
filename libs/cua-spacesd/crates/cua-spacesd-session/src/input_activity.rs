@@ -20,6 +20,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use cua_spacesd_provider_api::input_authority::{
+    AdmissionKind, AuthorityError, CleanupReceipt, InputDispatchPermit, InputReservation,
+    NativeInputAuthority, VerifiedSession,
+};
+use cua_spacesd_provider_api::{CheckedInputCleanup, ProviderError};
 use tokio::sync::OwnedMutexGuard;
 
 /// The last injected input.
@@ -39,6 +44,7 @@ pub struct InputActivity {
     lock: Arc<tokio::sync::Mutex<()>>,
     pending: AtomicUsize,
     last: Mutex<Option<LastInput>>,
+    authority: Arc<NativeInputAuthority>,
 }
 
 impl Default for InputActivity {
@@ -47,13 +53,23 @@ impl Default for InputActivity {
             lock: Arc::new(tokio::sync::Mutex::new(())),
             pending: AtomicUsize::new(0),
             last: Mutex::new(None),
+            authority: NativeInputAuthority::disabled(),
         }
     }
 }
 
 /// The process-wide record every production injection path uses.
+static GLOBAL: OnceLock<Arc<InputActivity>> = OnceLock::new();
+
+/// Trusted startup configuration must run before any global input access.
+/// Refuses replacement of an initialized record or its existing callers.
+pub fn configure_global(authority: Arc<NativeInputAuthority>) -> Result<(), AuthorityError> {
+    GLOBAL
+        .set(InputActivity::with_authority(authority))
+        .map_err(|_| AuthorityError::Busy)
+}
+
 pub fn global() -> &'static Arc<InputActivity> {
-    static GLOBAL: OnceLock<Arc<InputActivity>> = OnceLock::new();
     GLOBAL.get_or_init(|| Arc::new(InputActivity::default()))
 }
 
@@ -63,15 +79,73 @@ impl InputActivity {
         Arc::new(Self::default())
     }
 
+    /// Construct with explicitly configured trusted authority. Production's
+    /// existing global record remains disabled unless startup installs one.
+    pub fn with_authority(authority: Arc<NativeInputAuthority>) -> Arc<Self> {
+        Arc::new(Self {
+            authority,
+            ..Self::default()
+        })
+    }
+
+    pub fn authority(&self) -> &Arc<NativeInputAuthority> {
+        &self.authority
+    }
+
+    /// Fences generation before awaiting execution drain. Cleanup is trusted
+    /// backend work and remains available after logout, expiry and cutoff.
+    /// Availability requires checked release, drain, synchronization and no
+    /// surviving admission reservations. Failure remains Unknown.
+    pub async fn cleanup<F>(&self, cleanup: F) -> Result<CleanupReceipt, AuthorityError>
+    where
+        F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
+    {
+        let ticket = self.authority.begin_cleanup()?;
+        let _execution = self.lock.clone().lock_owned().await;
+        self.authority.complete_cleanup(ticket, cleanup())
+    }
+
+    pub fn cleanup_blocking<F>(&self, cleanup: F) -> Result<CleanupReceipt, AuthorityError>
+    where
+        F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
+    {
+        let ticket = self.authority.begin_cleanup()?;
+        let _execution = self.lock.clone().blocking_lock_owned();
+        self.authority.complete_cleanup(ticket, cleanup())
+    }
+
     /// Announce an injection: counted as pending at once, before the caller
     /// waits for the pointer lock.
     pub fn announce(self: &Arc<Self>, principal: &str) -> Announced {
+        self.announce_reserved(
+            principal,
+            self.authority.reserve(AdmissionKind::NativeInput),
+        )
+    }
+
+    /// Only a server-verified local token can announce exclusive owner input.
+    pub fn announce_verified(
+        self: &Arc<Self>,
+        principal: &str,
+        session: &VerifiedSession,
+        generation: u64,
+    ) -> Announced {
+        self.announce_reserved(principal, self.authority.reserve_owner(session, generation))
+    }
+
+    fn announce_reserved(
+        self: &Arc<Self>,
+        principal: &str,
+        reservation: Result<InputReservation, AuthorityError>,
+    ) -> Announced {
         self.pending.fetch_add(1, Ordering::SeqCst);
         Announced {
             activity: self.clone(),
             principal: principal.to_owned(),
             position: None,
             done: false,
+            reservation: Some(reservation),
+            accepted: self.authority.is_disabled(),
         }
     }
 
@@ -101,8 +175,33 @@ impl InputActivity {
     }
 
     /// The pointer lock, if nobody holds it (the probe never waits).
-    pub fn try_lock_pointer(&self) -> Option<OwnedMutexGuard<()>> {
-        self.lock.clone().try_lock_owned().ok()
+    pub fn try_lock_pointer(&self) -> Option<InputProbeGuard> {
+        if !self.authority.probes_allowed() {
+            return None;
+        }
+        let reservation = self.authority.reserve(AdmissionKind::NativeInput).ok()?;
+        let guard = self.lock.clone().try_lock_owned().ok()?;
+        let permit = reservation.into_permit().ok()?;
+        Some(InputProbeGuard {
+            permit,
+            _guard: guard,
+        })
+    }
+}
+
+/// Holds both probe admission and execution serialization. Physical probes
+/// need the same immediate per-event check as injected input.
+#[derive(Debug)]
+pub struct InputProbeGuard {
+    permit: InputDispatchPermit,
+    _guard: OwnedMutexGuard<()>,
+}
+impl InputProbeGuard {
+    pub fn check_event(&self) -> Result<(), AuthorityError> {
+        self.permit.check_event()
+    }
+    pub fn dispatch_permit(&self) -> &InputDispatchPermit {
+        &self.permit
     }
 }
 
@@ -114,6 +213,8 @@ pub struct Announced {
     principal: String,
     position: Option<(f64, f64)>,
     done: bool,
+    reservation: Option<Result<InputReservation, AuthorityError>>,
+    accepted: bool,
 }
 
 impl Announced {
@@ -124,21 +225,35 @@ impl Announced {
     }
 
     /// Wait for the pointer lock (async paths).
-    pub async fn acquire(self) -> InputGuard {
+    pub async fn acquire(mut self) -> Result<InputGuard, AuthorityError> {
         let guard = self.activity.lock.clone().lock_owned().await;
-        InputGuard {
+        let permit = self
+            .reservation
+            .take()
+            .ok_or(AuthorityError::Unknown)??
+            .into_permit()?;
+        self.accepted = true;
+        Ok(InputGuard {
             announced: self,
             _guard: guard,
-        }
+            permit,
+        })
     }
 
     /// Wait for the pointer lock from a blocking thread.
-    pub fn acquire_blocking(self) -> InputGuard {
+    pub fn acquire_blocking(mut self) -> Result<InputGuard, AuthorityError> {
         let guard = self.activity.lock.clone().blocking_lock_owned();
-        InputGuard {
+        let permit = self
+            .reservation
+            .take()
+            .ok_or(AuthorityError::Unknown)??
+            .into_permit()?;
+        self.accepted = true;
+        Ok(InputGuard {
             announced: self,
             _guard: guard,
-        }
+            permit,
+        })
     }
 
     fn finish(&mut self) {
@@ -146,7 +261,9 @@ impl Announced {
             return;
         }
         self.done = true;
-        self.activity.note(&self.principal, self.position);
+        if self.accepted {
+            self.activity.note(&self.principal, self.position);
+        }
         self.activity.pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -161,10 +278,20 @@ impl Drop for Announced {
 #[derive(Debug)]
 pub struct InputGuard {
     announced: Announced,
+    permit: InputDispatchPermit,
     _guard: OwnedMutexGuard<()>,
 }
 
 impl InputGuard {
+    /// Borrow while this guard owns the execution lock. Every native event
+    /// must validate this permit immediately before its side effect.
+    pub fn dispatch_permit(&self) -> &InputDispatchPermit {
+        &self.permit
+    }
+    pub fn check_event(&self) -> Result<(), AuthorityError> {
+        self.permit.check_event()
+    }
+
     /// Correct the recorded end position (known only after injecting).
     pub fn set_position(&mut self, position: Option<(f64, f64)>) {
         self.announced.position = position;
@@ -188,7 +315,7 @@ mod tests {
         let announced = a.announce("alice").at(Some((1.0, 2.0)));
         assert_eq!(a.pending(), 1);
         assert!(!a.idle_for(Duration::from_millis(0)));
-        let guard = announced.acquire().await;
+        let guard = announced.acquire().await.unwrap();
         assert!(a.try_lock_pointer().is_none(), "injection holds the lock");
         drop(guard);
         assert_eq!(a.pending(), 0);
@@ -219,8 +346,138 @@ mod tests {
         let guard = tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
         drop(guard);
         assert_eq!(a.pending(), 0);
+    }
+    struct FixtureClock;
+    impl cua_spacesd_provider_api::input_authority::AuthorityClock for FixtureClock {
+        fn now(&self) -> cua_spacesd_provider_api::input_authority::ClockSample {
+            cua_spacesd_provider_api::input_authority::ClockSample {
+                unix_ms: (cua_spacesd_provider_api::input_authority::PILOT_CUTOFF_UNIX_SECONDS
+                    - 60)
+                    * 1000,
+                monotonic_ms: 0,
+            }
+        }
+    }
+    struct FixtureVerifier;
+    impl cua_spacesd_provider_api::input_authority::SessionVerifier for FixtureVerifier {
+        fn verify_active(
+            &self,
+            proof: &cua_spacesd_provider_api::input_authority::SessionProof,
+            _: u64,
+        ) -> Result<cua_spacesd_provider_api::input_authority::OwnerSession, AuthorityError>
+        {
+            if proof.evidence != b"fixture-only" {
+                return Err(AuthorityError::AuthenticationRequired);
+            }
+            Ok(cua_spacesd_provider_api::input_authority::OwnerSession {
+                owner: "owner".into(),
+                session: "session".into(),
+            })
+        }
+    }
+    fn successful_cleanup() -> Result<CheckedInputCleanup, ProviderError> {
+        Ok(CheckedInputCleanup {
+            released_keys: 0,
+            released_buttons: 0,
+            drained: true,
+            synchronized: true,
+        })
+    }
+    async fn enabled_fixture() -> (Arc<InputActivity>, VerifiedSession) {
+        use cua_spacesd_provider_api::input_authority::{
+            GuestIdentity, LeaseBinding, PILOT_CUTOFF_UNIX_SECONDS, SessionProof,
+        };
+        let guest = GuestIdentity {
+            canonical_guest: "guest".into(),
+            incarnation: "boot".into(),
+        };
+        let authority = NativeInputAuthority::enabled(
+            guest.clone(),
+            "input".into(),
+            Arc::new(FixtureVerifier),
+            Arc::new(FixtureClock),
+        )
+        .unwrap();
+        let session = authority
+            .verify_session(SessionProof {
+                audience: "input".into(),
+                binding: LeaseBinding {
+                    guest,
+                    media_session: "media".into(),
+                    geometry_generation: 4,
+                },
+                nonce: "fixture-nonce".into(),
+                expires_unix_ms: (PILOT_CUTOFF_UNIX_SECONDS - 10) * 1000,
+                evidence: b"fixture-only".to_vec(),
+            })
+            .unwrap();
+        let activity = InputActivity::with_authority(authority);
+        activity.cleanup(successful_cleanup).await.unwrap();
+        (activity, session)
+    }
+    #[tokio::test]
+    async fn enabled_take_refuses_queued_native_input_and_physical_probe() {
+        let (a, session) = enabled_fixture().await;
+        let queued = a.announce("agent");
+        assert_eq!(
+            a.authority.take(&session, 1, "take").unwrap_err(),
+            AuthorityError::Busy
+        );
+        drop(queued);
+        let probe = a.try_lock_pointer().unwrap();
+        assert_eq!(
+            a.authority.take(&session, 1, "take").unwrap_err(),
+            AuthorityError::Busy
+        );
+        drop(probe);
+        let lease = a.authority.take(&session, 1, "take").unwrap();
+        assert!(a.try_lock_pointer().is_none());
+        assert_eq!(
+            a.announce("agent").acquire().await.unwrap_err(),
+            AuthorityError::NotOwner
+        );
+        assert!(a.last().is_none());
+        assert_eq!(a.pending(), 0);
+        let guard = a
+            .announce_verified("owner", &session, lease.generation)
+            .acquire()
+            .await
+            .unwrap();
+        guard.check_event().unwrap();
+        drop(guard);
+        assert_eq!(a.last().unwrap().principal, "owner");
+    }
+    #[tokio::test]
+    async fn cleanup_fences_before_waiting_for_execution_and_denies_queued_owner() {
+        let (a, session) = enabled_fixture().await;
+        let lease = a.authority.take(&session, 1, "take").unwrap();
+        let guard = a
+            .announce_verified("owner", &session, lease.generation)
+            .acquire()
+            .await
+            .unwrap();
+        let queued = a.announce_verified("owner", &session, lease.generation);
+        let cleanup_activity = a.clone();
+        let cleanup =
+            tokio::spawn(async move { cleanup_activity.cleanup(successful_cleanup).await });
+        tokio::task::yield_now().await;
+        assert_eq!(a.authority.generation().unwrap(), lease.generation + 1);
+        assert_eq!(guard.check_event().unwrap_err(), AuthorityError::Revoking);
+        assert!(!cleanup.is_finished());
+        drop(guard);
+        // Queued reservation keeps cleanup unavailable until drained. It cannot
+        // inject either after Revoking or after the resulting Unknown state.
+        assert_eq!(queued.acquire().await.unwrap_err(), AuthorityError::Unknown);
+        assert_eq!(
+            cleanup.await.unwrap().unwrap_err(),
+            AuthorityError::CleanupFailed
+        );
+        assert_eq!(a.pending(), 0);
+        let receipt = a.cleanup(successful_cleanup).await.unwrap();
+        assert!(receipt.available);
     }
 }
