@@ -506,10 +506,14 @@ impl ProcessManager {
         };
         // From this point a child exists; retention is conservative even if
         // subsequent setup fails. OS process groups alone cannot contain it.
-        self.process_admissions
-            .lock()
-            .expect("admissions lock")
-            .push(permit);
+        if !self.input_authority.is_disabled() {
+            self.process_admissions
+                .lock()
+                .expect("admissions lock")
+                .push(permit);
+        }
+        // A disabled instance cannot become enabled in place; legacy process
+        // starts do not need permanent reservations and retain no leaked state.
         let Spawned {
             child,
             pid,
@@ -632,7 +636,7 @@ impl ProcessManager {
                 Err(error) => end.error = format!("wait failed: {error}"),
             }
             *waited.end.lock().expect("end lock") = Some((end, Instant::now()));
-            waited.input.lock().await.writer = None;
+            let _ = close_writer_authorized(&waited).await;
             waited.output.close();
             manager.refresh_count();
             manager.sweep();
@@ -704,6 +708,21 @@ async fn pump(
             Ok(n) => output.push(kind, Bytes::copy_from_slice(&buf[..n])),
         }
     }
+}
+
+async fn close_writer_authorized(entry: &ProcessEntry) -> Result<(), Status> {
+    let admission = entry
+        .input_authority
+        .reserve(AdmissionKind::NativeInput)
+        .map_err(admission_status)?;
+    let mut state = entry.input.lock().await;
+    let permit = admission.into_permit().map_err(admission_status)?;
+    permit
+        .with_event(|| {
+            state.writer = None;
+            Ok::<_, Status>(())
+        })
+        .map_err(event_status)
 }
 
 async fn signal_authorized(
@@ -1187,14 +1206,20 @@ impl ProcessService for ProcessServiceImpl {
                 write_authorized(writer, eof, &permit, false).await?;
             }
         } else if let Some(mut writer) = state.writer.take() {
-            std::future::poll_fn(|cx| {
+            let result = std::future::poll_fn(|cx| {
                 match permit.with_event(|| Ok::<_, Status>(Pin::new(&mut writer).poll_shutdown(cx)))
                 {
                     Ok(poll) => poll.map(|_| Ok(())),
                     Err(error) => std::task::Poll::Ready(Err(event_status(error))),
                 }
             })
-            .await?;
+            .await;
+            if let Err(error) = result {
+                // An authority refusal must not close the pipe by dropping its
+                // writer. Keep it registered until an admitted close succeeds.
+                state.writer = Some(writer);
+                return Err(error);
+            }
         }
         Ok(Response::new(CloseStdinResponse {}))
     }
