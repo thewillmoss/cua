@@ -4,7 +4,7 @@
 //! Optional native dispatch authority. This covers cooperating native dispatch
 //! and admissions only, not independent X11, CDP, shell or noVNC access.
 //! No network claim, JSON field, UID or media session id is authentication.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -174,6 +174,7 @@ struct State {
     generation: u64,
     next_admission: u64,
     admissions: BTreeMap<u64, AdmissionKind>,
+    consumed_nonces: BTreeSet<(String, String, String)>,
 }
 pub struct NativeInputAuthority {
     issuer: u64,
@@ -223,6 +224,7 @@ impl NativeInputAuthority {
                 generation: 0,
                 next_admission: 0,
                 admissions: BTreeMap::new(),
+                consumed_nonces: BTreeSet::new(),
             }),
         }
     }
@@ -329,6 +331,15 @@ impl NativeInputAuthority {
         if !state.admissions.is_empty() {
             return Err(AuthorityError::Busy);
         }
+        let nonce = (
+            session.owner.owner.clone(),
+            session.owner.session.clone(),
+            session.proof.nonce.clone(),
+        );
+        if state.consumed_nonces.contains(&nonce) {
+            return Err(AuthorityError::AuthenticationRequired);
+        }
+        state.consumed_nonces.insert(nonce);
         state.generation = state
             .generation
             .checked_add(1)
@@ -372,6 +383,14 @@ impl NativeInputAuthority {
         let now = self.clock.now();
         self.authenticate(session, now)?;
         let mut state = self.state.lock().map_err(|_| AuthorityError::Poisoned)?;
+        let nonce = (
+            session.owner.owner.clone(),
+            session.owner.session.clone(),
+            session.proof.nonce.clone(),
+        );
+        if state.consumed_nonces.contains(&nonce) {
+            return Err(AuthorityError::AuthenticationRequired);
+        }
         let Phase::Exclusive(lease) = &mut state.phase else {
             return Err(AuthorityError::NotOwner);
         };
@@ -393,7 +412,9 @@ impl NativeInputAuthority {
         lease.receipt.deadline_unix_ms = deadline;
         lease.monotonic_deadline = now.monotonic_ms.saturating_add(deadline - now.unix_ms);
         lease.session = session.clone();
-        Ok(lease.receipt.clone())
+        let receipt = lease.receipt.clone();
+        state.consumed_nonces.insert(nonce);
+        Ok(receipt)
     }
     pub fn is_disabled(&self) -> bool {
         self.state
@@ -488,6 +509,38 @@ impl NativeInputAuthority {
             }
         }
     }
+    /// Authenticated client release, bound to the exact lease generation and
+    /// native media/geometry/guest incarnation. A delayed old-owner request
+    /// cannot revoke a replacement lease. Server cleanup after auth expiry or
+    /// cutoff must instead use the trusted internal `begin_cleanup` path.
+    pub fn begin_release(
+        &self,
+        session: &VerifiedSession,
+        expected_generation: u64,
+    ) -> Result<CleanupTicket, AuthorityError> {
+        self.authenticate(session, self.clock.now())?;
+        let mut state = self.state.lock().map_err(|_| AuthorityError::Poisoned)?;
+        if state.generation != expected_generation {
+            return Err(AuthorityError::StaleGeneration);
+        }
+        let Phase::Exclusive(lease) = &state.phase else {
+            return Err(AuthorityError::NotOwner);
+        };
+        if session.owner != lease.session.owner || session.proof.binding != lease.receipt.binding {
+            return Err(AuthorityError::NotOwner);
+        }
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or(AuthorityError::Unknown)?;
+        state.phase = Phase::Revoking;
+        Ok(CleanupTicket {
+            issuer: self.issuer,
+            generation: state.generation,
+            disabled: false,
+        })
+    }
+
     /// Fences dispatch before any caller awaits the execution mutex. This is a
     /// trusted cleanup operation, independent of owner auth or an expired lease.
     pub fn begin_cleanup(&self) -> Result<CleanupTicket, AuthorityError> {
@@ -655,11 +708,18 @@ mod tests {
         ) -> Result<OwnerSession, AuthorityError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             // Public dummy fixture bytes; no keys or real authentication.
-            if !self.active.load(Ordering::SeqCst) || proof.evidence != b"fixture-only" {
+            if !self.active.load(Ordering::SeqCst)
+                || (proof.evidence != b"fixture-only" && proof.evidence != b"fixture-other-owner")
+            {
                 return Err(AuthorityError::AuthenticationRequired);
             }
             Ok(OwnerSession {
-                owner: "fixture-owner".into(),
+                owner: if proof.evidence == b"fixture-other-owner" {
+                    "other-owner"
+                } else {
+                    "fixture-owner"
+                }
+                .into(),
                 session: "fixture-session".into(),
             })
         }
@@ -977,6 +1037,84 @@ mod tests {
             )
             .unwrap()
             .available
+        );
+    }
+    #[test]
+    fn typed_old_owner_release_cannot_revoke_replacement_or_new_incarnation() {
+        let (a, c, _) = fixture();
+        cleaned(&a);
+        let old = a
+            .verify_session(proof(&a, &c, "old-media", "old-nonce"))
+            .unwrap();
+        let first = a.take(&old, 1, "first").unwrap();
+        let ticket = a.begin_release(&old, first.generation).unwrap();
+        a.complete_cleanup(
+            ticket,
+            Ok(crate::CheckedInputCleanup {
+                released_keys: 0,
+                released_buttons: 0,
+                drained: true,
+                synchronized: true,
+            }),
+        )
+        .unwrap();
+        let mut p = proof(&a, &c, "new-media", "new-nonce");
+        p.evidence = b"fixture-other-owner".to_vec();
+        let new = a.verify_session(p).unwrap();
+        let second = a.take(&new, a.generation().unwrap(), "second").unwrap();
+        assert_eq!(
+            a.begin_release(&old, first.generation).unwrap_err(),
+            AuthorityError::StaleGeneration
+        );
+        assert_eq!(
+            a.begin_release(&old, second.generation).unwrap_err(),
+            AuthorityError::NotOwner
+        );
+        a.reserve_owner(&new, second.generation)
+            .unwrap()
+            .into_permit()
+            .unwrap()
+            .check_event()
+            .unwrap();
+        assert_eq!(a.generation().unwrap(), second.generation);
+        let (restarted, _, _) = fixture();
+        assert_eq!(
+            restarted.begin_release(&old, first.generation).unwrap_err(),
+            AuthorityError::AuthenticationRequired
+        );
+        assert_eq!(restarted.generation().unwrap(), 0);
+    }
+    #[test]
+    fn previously_consumed_nonce_cannot_renew_again_or_retake_after_release() {
+        let (a, c, _) = fixture();
+        cleaned(&a);
+        let first = a
+            .verify_session(proof(&a, &c, "media", "first-nonce"))
+            .unwrap();
+        let lease = a.take(&first, 1, "first").unwrap();
+        let fresh = a
+            .verify_session(proof(&a, &c, "media", "fresh-nonce"))
+            .unwrap();
+        a.renew(&fresh, lease.generation).unwrap();
+        assert_eq!(
+            a.renew(&first, lease.generation).unwrap_err(),
+            AuthorityError::AuthenticationRequired
+        );
+        let ticket = a.begin_release(&fresh, lease.generation).unwrap();
+        a.complete_cleanup(
+            ticket,
+            Ok(crate::CheckedInputCleanup {
+                released_keys: 0,
+                released_buttons: 0,
+                drained: true,
+                synchronized: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            a.take(&first, a.generation().unwrap(), "retake")
+                .unwrap_err(),
+            AuthorityError::AuthenticationRequired
         );
     }
 }
