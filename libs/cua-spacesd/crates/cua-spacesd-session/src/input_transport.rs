@@ -148,6 +148,10 @@ pub struct ReceiptExpectation {
     pub op_id: String,
     pub handle: String,
     pub outcome: ReceiptOutcome,
+    pub first_sequence: Option<u64>,
+    pub through_sequence: Option<u64>,
+    pub event_count: usize,
+    pub deadline_unix_ms: Option<u64>,
 }
 /// A sealed cryptographically checked receipt, never deserializable by callers.
 pub struct VerifiedNativeReceipt(ReceiptClaims);
@@ -208,6 +212,10 @@ impl NativeHmacReceiptIssuer {
             || c.op_id != expected.op_id
             || c.handle != expected.handle
             || c.outcome != expected.outcome
+            || c.first_sequence != expected.first_sequence
+            || c.through_sequence != expected.through_sequence
+            || c.event_count != expected.event_count
+            || c.deadline_unix_ms != expected.deadline_unix_ms
         {
             return Err(TransportError::ReceiptAuthentication);
         }
@@ -498,7 +506,80 @@ fn decode_batch(frame: BatchFrame) -> Result<InteractiveInputBatch, TransportErr
     if text_bytes > 2048 || !identifier(&batch.session_id.0) {
         return Err(TransportError::InvalidFrame);
     }
+    validate_phone_events(&batch)?;
     Ok(batch)
+}
+
+/// Narrow initial phone contract. Coordinates are normalized; precise scroll
+/// deltas are CSS pixels. Other keyboard/modifier/button semantics require a
+/// separate provider contract rather than permissive RCDP forwarding.
+fn validate_phone_events(batch: &InteractiveInputBatch) -> Result<(), TransportError> {
+    for event in &batch.events {
+        match event {
+            InteractiveInputEvent::TextCommit { text } => {
+                if text.contains('\0') {
+                    return Err(TransportError::InvalidFrame);
+                }
+            }
+            InteractiveInputEvent::Key {
+                key,
+                modifiers,
+                repeat,
+                ..
+            } => {
+                if !modifiers.is_empty()
+                    || *repeat
+                    || !matches!(
+                        key.as_str(),
+                        "Enter"
+                            | "Tab"
+                            | "Backspace"
+                            | "Delete"
+                            | "Escape"
+                            | "Home"
+                            | "End"
+                            | "PageUp"
+                            | "PageDown"
+                            | "ArrowUp"
+                            | "ArrowDown"
+                            | "ArrowLeft"
+                            | "ArrowRight"
+                    )
+                {
+                    return Err(TransportError::InvalidFrame);
+                }
+            }
+            InteractiveInputEvent::Pointer {
+                phase,
+                button,
+                modifiers,
+                ..
+            } => {
+                if !modifiers.is_empty() {
+                    return Err(TransportError::InvalidFrame);
+                }
+                match phase {
+                    InputPointerPhase::Move if button.is_none() => {}
+                    InputPointerPhase::Down | InputPointerPhase::Up
+                        if *button == Some(InputPointerButton::Left) => {}
+                    // Blur/cancel clients must request explicit Release. An
+                    // Input frame never changes meaning into a cleanup operation.
+                    _ => return Err(TransportError::InvalidFrame),
+                }
+            }
+            InteractiveInputEvent::Scroll {
+                delta_x,
+                delta_y,
+                precise,
+                ..
+            } => {
+                if !*precise || delta_x.abs() > 1200.0 || delta_y.abs() > 1200.0 {
+                    return Err(TransportError::InvalidFrame);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1313,6 +1394,10 @@ mod tests {
             op_id: "crypto-input".into(),
             handle: "native-1".into(),
             outcome: ReceiptOutcome::Dispatched,
+            first_sequence: Some(1),
+            through_sequence: Some(1),
+            event_count: 1,
+            deadline_unix_ms: None,
         }
     }
     fn verify_error(result: Result<VerifiedNativeReceipt, TransportError>) -> TransportError {
@@ -1453,6 +1538,148 @@ mod tests {
         invalid.provenance = "fixture".into();
         assert_eq!(
             error(issuer.issue(invalid)),
+            TransportError::ReceiptAuthentication
+        );
+    }
+    #[tokio::test]
+    async fn narrow_phone_semantics_reject_before_reservation_or_native_calls() {
+        let (transport, native, _) = fixture(Arc::new(FixtureIssuer)).await;
+        send(&transport, take()).await.unwrap();
+        let key = json!({"kind":"key","key":"Enter","state":"down","modifiers":[],"repeat":false});
+        let pointer = json!({"kind":"pointer","phase":"move","button":null,"x_normalized":0.5,"y_normalized":0.5,"modifiers":[]});
+        let scroll = json!({"kind":"scroll","x_normalized":0.5,"y_normalized":0.5,"delta_x":0.0,"delta_y":1200.0,"phase":"changed","momentum_phase":"none","precise":true});
+        let mut invalid = vec![json!({"kind":"text_commit","text":"NUL\0denied"})];
+        for (field, value) in [
+            ("key", json!("Function")),
+            ("key", json!("a")),
+            ("modifiers", json!(["function"])),
+            ("modifiers", json!(["control"])),
+            ("repeat", json!(true)),
+        ] {
+            let mut event = key.clone();
+            event[field] = value;
+            invalid.push(event);
+        }
+        for (field, value) in [
+            ("button", json!("left")),
+            ("button", json!("right")),
+            ("modifiers", json!(["shift"])),
+            ("phase", json!("down")),
+        ] {
+            let mut event = pointer.clone();
+            event[field] = value;
+            invalid.push(event);
+        }
+        for (field, value) in [
+            ("delta_x", json!(1200.1)),
+            ("delta_y", json!(-1200.1)),
+            ("delta_y", json!(1e100)),
+            ("precise", json!(false)),
+            ("phase", json!("unclassified")),
+        ] {
+            let mut event = scroll.clone();
+            event[field] = value;
+            invalid.push(event);
+        }
+        for (index, event) in invalid.into_iter().enumerate() {
+            let mut frame = input(1, &format!("invalid-{index}"));
+            frame["batch"]["events"] = json!([event]);
+            assert_eq!(
+                error(send(&transport, frame).await),
+                TransportError::InvalidFrame
+            );
+        }
+        assert!(native.events.lock().unwrap().is_empty());
+        assert_eq!(native.cleanups.load(Ordering::SeqCst), 0);
+        // Every fixed navigation key is accepted without broad key aliases.
+        let mut first = 1;
+        for name in [
+            "Enter",
+            "Tab",
+            "Backspace",
+            "Delete",
+            "Escape",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "ArrowRight",
+        ] {
+            let mut event = key.clone();
+            event["key"] = json!(name);
+            let mut frame = input(first, name);
+            frame["batch"]["events"] = json!([event]);
+            send(&transport, frame).await.unwrap();
+            first += 1;
+        }
+        let mut down = pointer.clone();
+        down["phase"] = json!("down");
+        down["button"] = json!("left");
+        let mut up = down.clone();
+        up["phase"] = json!("up");
+        let mut frame = input(first, "bounded-pointer-scroll");
+        frame["batch"]["events"] = json!([pointer, down, up, scroll]);
+        send(&transport, frame).await.unwrap();
+        assert_eq!(native.events.lock().unwrap().len(), 17);
+    }
+    #[tokio::test]
+    async fn pointer_cancel_is_refused_and_explicit_release_checks_cleanup() {
+        let (transport, native, _) = fixture(Arc::new(FixtureIssuer)).await;
+        send(&transport, take()).await.unwrap();
+        let cancel = json!({"kind":"pointer","phase":"cancel","button":null,"x_normalized":0.5,"y_normalized":0.5,"modifiers":[]});
+        let mut frame = input(1, "cancel");
+        frame["batch"]["events"] = json!([cancel]);
+        assert_eq!(
+            error(send(&transport, frame).await),
+            TransportError::InvalidFrame
+        );
+        assert!(native.events.lock().unwrap().is_empty());
+        assert_eq!(native.cleanups.load(Ordering::SeqCst), 0);
+        let receipt = send(&transport, release(2)).await.unwrap();
+        assert_eq!(receipt.claims.outcome, ReceiptOutcome::Released);
+        assert_eq!(receipt.claims.generation, 3);
+        assert!(receipt.claims.drained && receipt.claims.synchronized && receipt.claims.available);
+        assert_eq!(native.cleanups.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn authentic_receipt_for_another_sequence_or_deadline_is_refused() {
+        let issuer = Arc::new(crypto_issuer("test-server", PUBLIC_TEST_KEY.to_vec()));
+        let (transport, _, _) = fixture(issuer.clone()).await;
+        let take_receipt = send(&transport, take()).await.unwrap();
+        let receipt = send(&transport, input(1, "crypto-input")).await.unwrap();
+        let expected = expected_dispatch();
+        let mut claims = receipt.claims.clone();
+        claims.first_sequence = Some(2);
+        claims.through_sequence = Some(2);
+        let wrong = issuer.issue(claims).unwrap();
+        assert_eq!(
+            verify_error(issuer.verify_json(&serde_json::to_vec(&wrong).unwrap(), &expected)),
+            TransportError::ReceiptAuthentication
+        );
+        let mut claims = receipt.claims.clone();
+        claims.event_count = 2;
+        claims.through_sequence = Some(2);
+        let wrong = issuer.issue(claims).unwrap();
+        assert_eq!(
+            verify_error(issuer.verify_json(&serde_json::to_vec(&wrong).unwrap(), &expected)),
+            TransportError::ReceiptAuthentication
+        );
+        let mut take_expected = expected;
+        take_expected.op_id = "take".into();
+        take_expected.outcome = ReceiptOutcome::Taken;
+        take_expected.first_sequence = None;
+        take_expected.through_sequence = None;
+        take_expected.event_count = 0;
+        take_expected.deadline_unix_ms = take_receipt.claims.deadline_unix_ms;
+        let bytes = serde_json::to_vec(&take_receipt).unwrap();
+        issuer.verify_json(&bytes, &take_expected).unwrap();
+        take_expected.deadline_unix_ms =
+            take_expected.deadline_unix_ms.map(|deadline| deadline + 1);
+        assert_eq!(
+            verify_error(issuer.verify_json(&bytes, &take_expected)),
             TransportError::ReceiptAuthentication
         );
     }
