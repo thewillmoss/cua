@@ -381,6 +381,16 @@ pub struct InteractiveInputOutcome {
     pub dispatch_micros: u64,
 }
 
+/// Evidence returned only after a native lease is closed and every held edge
+/// has been released with checked native calls and a server synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedInputCleanup {
+    pub released_keys: usize,
+    pub released_buttons: usize,
+    pub drained: bool,
+    pub synchronized: bool,
+}
+
 /// One stateful native input session. Implementations preserve event ordering
 /// and keep any native source/button/gesture state alive between batches.
 pub trait InteractiveInputLease: Send + Sync + 'static {
@@ -389,10 +399,32 @@ pub trait InteractiveInputLease: Send + Sync + 'static {
         batch: &InteractiveInputBatch,
     ) -> Result<InteractiveInputOutcome, ProviderError>;
 
+    /// Ownership-protected native delivery. Legacy providers must explicitly
+    /// implement event-level checks; a preflight followed by `dispatch` is unsafe.
+    fn dispatch_authorized(
+        &self,
+        _batch: &InteractiveInputBatch,
+        _permit: &crate::input_authority::InputDispatchPermit,
+    ) -> Result<InteractiveInputOutcome, ProviderError> {
+        Err(ProviderError::new(
+            ProviderErrorCode::Unsupported,
+            "this native input lease does not implement per-event authorization",
+        ))
+    }
+
     /// Release every key and button this lease still holds down. Called when
     /// input ownership of the target moves to another principal, so a
     /// change of owner never leaves stuck modifiers.
     fn release_all(&self) {}
+
+    /// Fail closed when the platform cannot establish native cleanup evidence.
+    /// A successful best-effort release is not sufficient for ownership handoff.
+    fn release_all_checked(&self) -> Result<CheckedInputCleanup, ProviderError> {
+        Err(ProviderError::new(
+            ProviderErrorCode::Unsupported,
+            "this native input lease does not implement checked cleanup",
+        ))
+    }
 }
 
 /// Who drives an interactive input session: the media session's principal

@@ -51,11 +51,20 @@ struct State {
     root: Window,
     keymap: KeyboardMap,
     held_keys: HashSet<String>,
+    held_native_keys: HashSet<u8>,
+    legacy_failure: Option<String>,
     held_buttons: HashSet<u8>,
     last_point: (i32, i32),
     scroll_residual_x: f64,
     scroll_residual_y: f64,
 }
+
+#[path = "native_lifecycle.rs"]
+pub mod native_lifecycle;
+pub use native_lifecycle::{
+    authorized_native_edge, checked_native_cleanup, CheckedInputCleanup, NativeCleanupBackend,
+    NativeInputDispatchGuard,
+};
 
 pub struct InteractiveInputSession {
     config: InteractiveInputConfig,
@@ -109,6 +118,8 @@ impl InteractiveInputSession {
                 root,
                 keymap,
                 held_keys: HashSet::new(),
+                held_native_keys: HashSet::new(),
+                legacy_failure: None,
                 held_buttons: HashSet::new(),
                 last_point: (0, 0),
                 scroll_residual_x: 0.0,
@@ -121,6 +132,11 @@ impl InteractiveInputSession {
             session.prepare(state).map_err(native)?;
         }
         Ok(session)
+    }
+
+    /// The checked owned-input contract is currently implemented for XTest only.
+    pub fn authorized_input_supported(&self) -> bool {
+        self.is_foreground()
     }
 
     fn is_foreground(&self) -> bool {
@@ -149,7 +165,12 @@ impl InteractiveInputSession {
         let state = guard.as_mut().ok_or(InteractiveInputError::Closed)?;
         self.prepare(state).map_err(native)?;
         for event in &batch.events {
-            self.dispatch_event(state, event).map_err(native)?;
+            if let Err(error) = self.dispatch_event(state, event) {
+                // Legacy chord/text helpers do not retain partial native edges.
+                // Checked handoff must refuse to certify such uncertain state.
+                state.legacy_failure = Some(error.to_string());
+                return Err(native(error));
+            }
         }
         x::sync(&state.conn).map_err(native)?;
         Ok(InteractiveInputReceipt {
@@ -159,21 +180,355 @@ impl InteractiveInputSession {
         })
     }
 
-    /// Release every held key and button (best effort) and close the session.
-    pub fn release_all(&self) {
-        let Some(mut state) = self.state.lock().unwrap().take() else {
-            return;
+    /// Authorized delivery: each native edge checks current generation/cutoff.
+    /// Background delivery is refused because legacy Xlib helpers combine
+    /// unchecked edges. The ordinary dispatch path remains a legacy API.
+    pub fn dispatch_authorized(
+        &self,
+        batch: &InteractiveInputBatch,
+        authority: &dyn NativeInputDispatchGuard<TargetedInputError>,
+    ) -> Result<InteractiveInputReceipt, InteractiveInputError> {
+        let started = Instant::now();
+        let through = validate_batch(batch)?;
+        if !self.is_foreground() {
+            return Err(InteractiveInputError::Native(
+                "authorized background input is unsupported".into(),
+            ));
+        }
+        let mut locked = self
+            .state
+            .lock()
+            .map_err(|_| InteractiveInputError::Native("input state mutex poisoned".into()))?;
+        let state = locked.as_mut().ok_or(InteractiveInputError::Closed)?;
+        // A granted lease never silently reactivates a window after focus loss.
+        if let Some(window) = self.config.window {
+            if x::active_window(&state.conn, state.root) != Some(window) {
+                return Err(InteractiveInputError::WouldRequireActivation(
+                    "authorized input target lost foreground focus".into(),
+                ));
+            }
+        }
+        for event in &batch.events {
+            self.dispatch_authorized_event(state, event, authority)
+                .map_err(native)?;
+        }
+        authority
+            .with_native_event(&mut || x::sync(&state.conn))
+            .map_err(native)?;
+        Ok(InteractiveInputReceipt {
+            through_sequence: through,
+            event_count: batch.events.len(),
+            dispatch_micros: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+        })
+    }
+
+    fn authorized_native_key(
+        conn: &RustConnection,
+        root: Window,
+        held: &mut HashSet<u8>,
+        authority: &dyn NativeInputDispatchGuard<TargetedInputError>,
+        code: u8,
+        press: bool,
+    ) -> Result<(), TargetedInputError> {
+        authorized_native_edge(authority, held, code, press, &mut || {
+            x::fake_key(conn, press, code, root)
+        })
+    }
+
+    fn authorized_key(
+        state: &mut State,
+        authority: &dyn NativeInputDispatchGuard<TargetedInputError>,
+        code: u8,
+        press: bool,
+    ) -> Result<(), TargetedInputError> {
+        Self::authorized_native_key(
+            &state.conn,
+            state.root,
+            &mut state.held_native_keys,
+            authority,
+            code,
+            press,
+        )
+    }
+
+    fn authorized_tap(
+        conn: &RustConnection,
+        root: Window,
+        keymap: &KeyboardMap,
+        held: &mut HashSet<u8>,
+        authority: &dyn NativeInputDispatchGuard<TargetedInputError>,
+        code: u8,
+        shift: bool,
+    ) -> Result<(), TargetedInputError> {
+        let shift_code = if shift {
+            keymap.lookup(x::XK_SHIFT_L).map(|(code, _)| code)
+        } else {
+            None
         };
-        let keys: Vec<String> = state.held_keys.drain().collect();
-        for key in keys {
-            let _ = self.key_edge(&mut state, &key, false, &[]);
+        if let Some(shift) = shift_code {
+            Self::authorized_native_key(conn, root, held, authority, shift, true)?;
         }
-        let buttons: Vec<u8> = state.held_buttons.drain().collect();
-        let (px, py) = state.last_point;
-        for button in buttons {
-            let _ = self.button_edge(&mut state, px, py, button, false);
+        Self::authorized_native_key(conn, root, held, authority, code, true)?;
+        Self::authorized_native_key(conn, root, held, authority, code, false)?;
+        if let Some(shift) = shift_code {
+            Self::authorized_native_key(conn, root, held, authority, shift, false)?;
         }
-        let _ = x::sync(&state.conn);
+        Ok(())
+    }
+
+    fn authorized_button(
+        state: &mut State,
+        authority: &dyn NativeInputDispatchGuard<TargetedInputError>,
+        button: u8,
+        press: bool,
+    ) -> Result<(), TargetedInputError> {
+        authorized_native_edge(
+            authority,
+            &mut state.held_buttons,
+            button,
+            press,
+            &mut || x::fake_button(&state.conn, press, button, state.root),
+        )
+    }
+
+    fn dispatch_authorized_event(
+        &self,
+        state: &mut State,
+        event: &InteractiveInputEvent,
+        authority: &dyn NativeInputDispatchGuard<TargetedInputError>,
+    ) -> Result<(), TargetedInputError> {
+        // Even non-mutating event processing fails closed after revocation.
+        authority.with_native_event(&mut || Ok(()))?;
+        match event {
+            InteractiveInputEvent::TextCommit { text } => {
+                for character in text.chars() {
+                    let sym = match character {
+                        '\n' | '\r' => x::XK_RETURN,
+                        '\t' => x::XK_TAB,
+                        other => x::char_keysym(other),
+                    };
+                    // Mapping edits are authority-checked, and restored by the
+                    // native guard even when a later edge is refused.
+                    let mut mapped = None;
+                    authority.with_native_event(&mut || {
+                        match state.keymap.lookup_or_remap(&state.conn, sym) {
+                            Ok(value) => mapped = Some(value),
+                            Err(error) => {
+                                state.legacy_failure = Some(format!("keyboard mapping: {error}"));
+                                return Err(error);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    let (code, shift, mut mapping) = mapped.expect("successful key mapping");
+                    let mut result = Self::authorized_tap(
+                        &state.conn,
+                        state.root,
+                        &state.keymap,
+                        &mut state.held_native_keys,
+                        authority,
+                        code,
+                        shift,
+                    );
+                    if result.is_ok() && mapping.is_some() {
+                        result = authority.with_native_event(&mut || x::sync(&state.conn));
+                        if result.is_ok() {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    // Mapping restoration is cleanup and remains allowed after
+                    // revocation. A failed restoration prevents checked handoff.
+                    if let Some(mapping) = mapping.as_mut() {
+                        if let Err(error) = mapping.restore_checked() {
+                            state.legacy_failure =
+                                Some(format!("keyboard map restoration: {error}"));
+                            return Err(x::failed(error));
+                        }
+                    }
+                    drop(mapping);
+                    result?;
+                }
+                Ok(())
+            }
+            InteractiveInputEvent::Key {
+                key,
+                state: key_state,
+                modifiers,
+                ..
+            } => {
+                let key = x::x_key_name(key);
+                let (code, shift) = x::key_code(&state.keymap, &key)?;
+                let modifiers = modifier_names(modifiers);
+                if !modifiers.is_empty() {
+                    if *key_state == KeyState::Up {
+                        return Ok(());
+                    }
+                    let mut held = Vec::new();
+                    for name in modifiers {
+                        let (modifier, _) = x::key_code(&state.keymap, &name)?;
+                        Self::authorized_key(state, authority, modifier, true)?;
+                        held.push(modifier);
+                    }
+                    Self::authorized_tap(
+                        &state.conn,
+                        state.root,
+                        &state.keymap,
+                        &mut state.held_native_keys,
+                        authority,
+                        code,
+                        shift,
+                    )?;
+                    for modifier in held.into_iter().rev() {
+                        Self::authorized_key(state, authority, modifier, false)?;
+                    }
+                    Ok(())
+                } else {
+                    Self::authorized_key(state, authority, code, *key_state == KeyState::Down)
+                }
+            }
+            InteractiveInputEvent::Pointer {
+                phase,
+                button,
+                x_normalized,
+                y_normalized,
+                ..
+            } => {
+                let (px, py) = self.root_point(state, *x_normalized, *y_normalized)?;
+                state.last_point = (px, py);
+                authority
+                    .with_native_event(&mut || x::fake_motion(&state.conn, state.root, px, py))?;
+                let button = match button {
+                    Some(PointerButton::Right) => x::XBUTTON_RIGHT,
+                    Some(PointerButton::Middle) => x::XBUTTON_MIDDLE,
+                    _ => x::XBUTTON_LEFT,
+                };
+                match phase {
+                    PointerPhase::Move => Ok(()),
+                    PointerPhase::Down => Self::authorized_button(state, authority, button, true),
+                    PointerPhase::Up | PointerPhase::Cancel => {
+                        Self::authorized_button(state, authority, button, false)
+                    }
+                }
+            }
+            InteractiveInputEvent::Scroll {
+                x_normalized,
+                y_normalized,
+                delta_x,
+                delta_y,
+                precise,
+                ..
+            } => {
+                let (px, py) = self.root_point(state, *x_normalized, *y_normalized)?;
+                authority
+                    .with_native_event(&mut || x::fake_motion(&state.conn, state.root, px, py))?;
+                let scale = if *precise {
+                    1.0 / PRECISE_PIXELS_PER_CLICK
+                } else {
+                    1.0
+                };
+                state.scroll_residual_x += delta_x * scale;
+                state.scroll_residual_y += delta_y * scale;
+                let dx = extract_integral(&mut state.scroll_residual_x);
+                let dy = extract_integral(&mut state.scroll_residual_y);
+                for (amount, negative, positive) in [
+                    (dy, x::XBUTTON_SCROLL_UP, x::XBUTTON_SCROLL_DOWN),
+                    (dx, x::XBUTTON_SCROLL_LEFT, x::XBUTTON_SCROLL_RIGHT),
+                ] {
+                    let button = if amount < 0 { negative } else { positive };
+                    for _ in 0..amount.unsigned_abs() {
+                        Self::authorized_button(state, authority, button, true)?;
+                        Self::authorized_button(state, authority, button, false)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Release held native state and remove the backend under the same mutex.
+    /// Attempt all releases even after a failure, but never fabricate success.
+    pub fn release_all_checked(&self) -> Result<CheckedInputCleanup, InteractiveInputError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| InteractiveInputError::Native("input state mutex poisoned".into()))?;
+        let mut state = guard.take().ok_or(InteractiveInputError::Closed)?;
+        let mut failure = state.legacy_failure.take().map(|message| {
+            InteractiveInputError::Native(format!(
+                "legacy input left uncertain native state: {message}"
+            ))
+        });
+        // Raw codes include partially delivered chords and text taps.
+        let mut codes = std::mem::take(&mut state.held_native_keys);
+        for key in std::mem::take(&mut state.held_keys) {
+            match x::key_code(&state.keymap, &key) {
+                Ok((code, _)) => {
+                    codes.insert(code);
+                }
+                Err(error) => {
+                    failure.get_or_insert(native(error));
+                }
+            }
+        }
+        let buttons = std::mem::take(&mut state.held_buttons);
+        struct Cleanup<'a> {
+            session: &'a InteractiveInputSession,
+            state: &'a mut State,
+        }
+        impl NativeCleanupBackend<TargetedInputError> for Cleanup<'_> {
+            fn release_key(&mut self, code: u8) -> Result<(), TargetedInputError> {
+                if self.session.is_foreground() {
+                    x::fake_key(&self.state.conn, false, code, self.state.root)
+                } else {
+                    self.session.window().and_then(|window| {
+                        x::background_key_event(
+                            &self.state.conn,
+                            self.state.root,
+                            window,
+                            code,
+                            false,
+                        )
+                    })
+                }
+            }
+            fn release_button(&mut self, button: u8) -> Result<(), TargetedInputError> {
+                if self.session.is_foreground() {
+                    x::fake_button(&self.state.conn, false, button, self.state.root)
+                } else {
+                    let (px, py) = self.state.last_point;
+                    self.session.button_edge(self.state, px, py, button, false)
+                }
+            }
+            fn synchronize(&mut self) -> Result<(), TargetedInputError> {
+                x::sync(&self.state.conn)
+            }
+        }
+        let receipt = checked_native_cleanup(
+            &mut Cleanup {
+                session: self,
+                state: &mut state,
+            },
+            codes,
+            buttons,
+        );
+        if let Err(error) = &receipt {
+            failure.get_or_insert_with(|| InteractiveInputError::Native(error.to_string()));
+        }
+        if !self.is_foreground() {
+            // Legacy Xlib background-button helpers do not check native errors.
+            failure.get_or_insert(InteractiveInputError::Native(
+                "checked background input cleanup is unsupported".into(),
+            ));
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        receipt.map_err(native)
+    }
+
+    /// Legacy best-effort close. Owned input must use the checked method.
+    pub fn release_all(&self) {
+        let _ = self.release_all_checked();
     }
 
     fn root_point(
