@@ -16,7 +16,9 @@ use cua_spacesd_provider_api::input_authority::{
     AuthorityError, GuestIdentity, LeaseBinding, OwnerSession, SessionProof, VerifiedSession,
 };
 use cua_spacesd_provider_api::InteractiveInputLease;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
 use crate::input_activity::InputActivity;
 
@@ -48,10 +50,11 @@ impl ReceiptIssuer for UnavailableReceiptIssuer {
 }
 
 /// Unsigned data for the trusted signer only; never a transport success response.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReceiptClaims {
     pub version: u8,
-    pub provenance: &'static str,
+    pub provenance: String,
     pub guest: String,
     pub incarnation: String,
     pub owner: String,
@@ -70,7 +73,7 @@ pub struct ReceiptClaims {
     pub synchronized: bool,
     pub available: bool,
 }
-#[derive(Clone, Copy, Serialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptOutcome {
     Taken,
@@ -83,22 +86,26 @@ pub enum ReceiptOutcome {
 /// Only an authenticated envelope is exportable. The constructor is a trusted
 /// signer integration API, not an assertion that arbitrary bytes are a signature.
 /// Callers must verify this envelope against their configured server issuer.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedReceipt {
+    scheme: String,
     issuer: String,
     claims: ReceiptClaims,
     authentication: Vec<u8>,
 }
 impl SignedReceipt {
     pub fn from_trusted_signer(
+        scheme: String,
         issuer: String,
         claims: ReceiptClaims,
         authentication: Vec<u8>,
     ) -> Result<Self, TransportError> {
-        if issuer.is_empty() || authentication.is_empty() {
+        if scheme.is_empty() || issuer.is_empty() || authentication.is_empty() {
             return Err(TransportError::ReceiptUnavailable);
         }
         Ok(Self {
+            scheme,
             issuer,
             claims,
             authentication,
@@ -106,10 +113,197 @@ impl SignedReceipt {
     }
 }
 
+const NATIVE_RECEIPT_SCHEME: &str = "hmac-sha256-v1";
+const NATIVE_RECEIPT_DOMAIN: &[u8] = b"cua-spacesd/native-input-receipt/v1\0";
+const RECEIPT_PROVENANCE: &str = "cua-spacesd-native-input-v1";
+
+/// Key material explicitly supplied by trusted server startup. Never a browser
+/// key or agent credential. This type does not establish custody against another
+/// process under the same UID; deployments must establish that boundary separately.
+/// There is deliberately no generator, environment/file loader or token fallback.
+pub struct TrustedReceiptKey(Vec<u8>);
+impl TrustedReceiptKey {
+    pub fn from_trusted_startup(bytes: Vec<u8>) -> Result<Self, TransportError> {
+        if bytes.len() < 32 {
+            return Err(TransportError::ReceiptUnavailable);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// Standard HMAC signing source seam. Operational key custody and owner-session
+/// authentication remain unconfigured unless trusted startup supplies them.
+pub struct NativeHmacReceiptIssuer {
+    issuer: String,
+    mac: Hmac<Sha256>,
+}
+/// Trusted backend's exact expected operation identity. Successful MAC validation
+/// is not proof of current availability, fresh ownership or replay acceptance;
+/// those checks still belong to the authority and operation ledger.
+#[derive(Clone)]
+pub struct ReceiptExpectation {
+    pub binding: LeaseBinding,
+    pub owner: OwnerSession,
+    pub generation: u64,
+    pub op_id: String,
+    pub handle: String,
+    pub outcome: ReceiptOutcome,
+}
+/// A sealed cryptographically checked receipt, never deserializable by callers.
+pub struct VerifiedNativeReceipt(ReceiptClaims);
+impl VerifiedNativeReceipt {
+    pub fn claims(&self) -> &ReceiptClaims {
+        &self.0
+    }
+}
+impl NativeHmacReceiptIssuer {
+    pub fn new(issuer: String, key: TrustedReceiptKey) -> Result<Self, TransportError> {
+        if !identifier(&issuer) {
+            return Err(TransportError::ReceiptUnavailable);
+        }
+        let mac = Hmac::<Sha256>::new_from_slice(&key.0)
+            .map_err(|_| TransportError::ReceiptUnavailable)?;
+        Ok(Self { issuer, mac })
+    }
+    fn authenticated_bytes(
+        issuer: &str,
+        claims: &ReceiptClaims,
+    ) -> Result<Vec<u8>, TransportError> {
+        // Tuple framing plus the domain prefix eliminates concatenation ambiguity;
+        // typed serde fields have fixed order and no caller-controlled extensions.
+        serde_json::to_vec(&(NATIVE_RECEIPT_SCHEME, issuer, claims))
+            .map_err(|_| TransportError::ReceiptAuthentication)
+    }
+    pub fn verify_json(
+        &self,
+        bytes: &[u8],
+        expected: &ReceiptExpectation,
+    ) -> Result<VerifiedNativeReceipt, TransportError> {
+        if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {
+            return Err(TransportError::ReceiptAuthentication);
+        }
+        let receipt: SignedReceipt =
+            serde_json::from_slice(bytes).map_err(|_| TransportError::ReceiptAuthentication)?;
+        if receipt.scheme != NATIVE_RECEIPT_SCHEME || receipt.issuer != self.issuer {
+            return Err(TransportError::ReceiptAuthentication);
+        }
+        validate_receipt_claims(&receipt.claims)?;
+        let mut mac = self.mac.clone();
+        mac.update(NATIVE_RECEIPT_DOMAIN);
+        mac.update(&Self::authenticated_bytes(
+            &receipt.issuer,
+            &receipt.claims,
+        )?);
+        // The standard implementation compares authentication in constant time.
+        mac.verify_slice(&receipt.authentication)
+            .map_err(|_| TransportError::ReceiptAuthentication)?;
+        let c = &receipt.claims;
+        if c.guest != expected.binding.guest.canonical_guest
+            || c.incarnation != expected.binding.guest.incarnation
+            || c.media_session != expected.binding.media_session
+            || c.geometry_generation != expected.binding.geometry_generation
+            || c.owner != expected.owner.owner
+            || c.owner_session != expected.owner.session
+            || c.generation != expected.generation
+            || c.op_id != expected.op_id
+            || c.handle != expected.handle
+            || c.outcome != expected.outcome
+        {
+            return Err(TransportError::ReceiptAuthentication);
+        }
+        Ok(VerifiedNativeReceipt(receipt.claims))
+    }
+}
+impl ReceiptIssuer for NativeHmacReceiptIssuer {
+    fn ready(&self) -> Result<(), TransportError> {
+        Ok(())
+    }
+    fn issue(&self, claims: ReceiptClaims) -> Result<SignedReceipt, TransportError> {
+        validate_receipt_claims(&claims)?;
+        let mut mac = self.mac.clone();
+        mac.update(NATIVE_RECEIPT_DOMAIN);
+        mac.update(&Self::authenticated_bytes(&self.issuer, &claims)?);
+        SignedReceipt::from_trusted_signer(
+            NATIVE_RECEIPT_SCHEME.into(),
+            self.issuer.clone(),
+            claims,
+            mac.finalize().into_bytes().to_vec(),
+        )
+    }
+}
+fn validate_receipt_claims(c: &ReceiptClaims) -> Result<(), TransportError> {
+    let bad = TransportError::ReceiptAuthentication;
+    if c.version != 1
+        || c.provenance != RECEIPT_PROVENANCE
+        || c.generation == 0
+        || [
+            &c.guest,
+            &c.incarnation,
+            &c.owner,
+            &c.owner_session,
+            &c.media_session,
+            &c.op_id,
+            &c.handle,
+        ]
+        .iter()
+        .any(|s| !identifier(s))
+        || c.drained != c.synchronized
+        || (c.available && !c.drained)
+    {
+        return Err(bad);
+    }
+    match c.outcome {
+        ReceiptOutcome::Dispatched => {
+            let first = c.first_sequence.ok_or(bad)?;
+            let through = c.through_sequence.ok_or(bad)?;
+            if first == 0
+                || c.event_count == 0
+                || c.event_count > 32
+                || first.checked_add(c.event_count as u64 - 1) != Some(through)
+                || c.deadline_unix_ms.is_some()
+                || c.drained
+                || c.available
+            {
+                return Err(bad);
+            }
+        }
+        _ => {
+            if c.first_sequence.is_some() || c.through_sequence.is_some() || c.event_count != 0 {
+                return Err(bad);
+            }
+            match c.outcome {
+                ReceiptOutcome::Taken => {
+                    if c.deadline_unix_ms.is_none() || c.drained || c.available {
+                        return Err(bad);
+                    }
+                }
+                ReceiptOutcome::Released => {
+                    if c.deadline_unix_ms.is_some() || !c.drained {
+                        return Err(bad);
+                    }
+                }
+                ReceiptOutcome::CleanupUnknown => {
+                    if c.deadline_unix_ms.is_some() || c.drained || c.available {
+                        return Err(bad);
+                    }
+                }
+                ReceiptOutcome::DispatchUnknown => {
+                    if c.deadline_unix_ms.is_some() {
+                        return Err(bad);
+                    }
+                }
+                ReceiptOutcome::Dispatched => unreachable!(),
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportError {
     InvalidFrame,
     ReceiptUnavailable,
+    ReceiptAuthentication,
     NativeSessionUnavailable,
     InvalidBinding,
     UnknownHandle,
@@ -627,7 +821,7 @@ fn validate_header(version: u8, op_id: &str) -> Result<(), TransportError> {
 fn claims(entry: &Entry, handle: &str, op_id: &str, outcome: ReceiptOutcome) -> ReceiptClaims {
     ReceiptClaims {
         version: 1,
-        provenance: "cua-spacesd-native-input-v1",
+        provenance: "cua-spacesd-native-input-v1".into(),
         guest: entry.binding.guest.canonical_guest.clone(),
         incarnation: entry.binding.guest.incarnation.clone(),
         owner: entry.owner.owner.clone(),
@@ -757,6 +951,7 @@ mod tests {
         }
         fn issue(&self, claims: ReceiptClaims) -> Result<SignedReceipt, TransportError> {
             SignedReceipt::from_trusted_signer(
+                "unit-fixture-unsigned".into(),
                 "unit-fixture-only".into(),
                 claims,
                 b"not-a-real-signature".to_vec(),
@@ -1090,5 +1285,175 @@ mod tests {
             TransportError::InFlight
         );
         assert!(native.events.lock().unwrap().is_empty());
+    }
+    // Fixed public unit-test vector material, never an operational credential.
+    const PUBLIC_TEST_KEY: [u8; 32] = [0x0b; 32];
+    fn crypto_issuer(name: &str, key: Vec<u8>) -> NativeHmacReceiptIssuer {
+        NativeHmacReceiptIssuer::new(
+            name.into(),
+            TrustedReceiptKey::from_trusted_startup(key).unwrap(),
+        )
+        .unwrap()
+    }
+    fn expected_dispatch() -> ReceiptExpectation {
+        ReceiptExpectation {
+            binding: LeaseBinding {
+                guest: GuestIdentity {
+                    canonical_guest: "guest".into(),
+                    incarnation: "boot".into(),
+                },
+                media_session: "media".into(),
+                geometry_generation: 4,
+            },
+            owner: OwnerSession {
+                owner: "fixture-owner".into(),
+                session: "fixture-session".into(),
+            },
+            generation: 2,
+            op_id: "crypto-input".into(),
+            handle: "native-1".into(),
+            outcome: ReceiptOutcome::Dispatched,
+        }
+    }
+    fn verify_error(result: Result<VerifiedNativeReceipt, TransportError>) -> TransportError {
+        match result {
+            Err(error) => error,
+            Ok(_) => panic!("expected authenticated receipt refusal"),
+        }
+    }
+    #[tokio::test]
+    async fn real_hmac_handler_roundtrip_and_authenticated_tampering_refused() {
+        let issuer = Arc::new(crypto_issuer("test-server", PUBLIC_TEST_KEY.to_vec()));
+        let (transport, _, _) = fixture(issuer.clone()).await;
+        send(&transport, take()).await.unwrap();
+        let receipt = send(&transport, input(1, "crypto-input")).await.unwrap();
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        let expected = expected_dispatch();
+        let verified = issuer.verify_json(&bytes, &expected).unwrap();
+        assert_eq!(verified.claims().through_sequence, Some(1));
+        assert_eq!(receipt.scheme, "hmac-sha256-v1");
+        assert_eq!(receipt.authentication.len(), 32);
+        let wrong_key = crypto_issuer("test-server", vec![0x0c; 32]);
+        assert_eq!(
+            verify_error(wrong_key.verify_json(&bytes, &expected)),
+            TransportError::ReceiptAuthentication
+        );
+        let wrong_issuer = crypto_issuer("another-server", PUBLIC_TEST_KEY.to_vec());
+        assert_eq!(
+            verify_error(wrong_issuer.verify_json(&bytes, &expected)),
+            TransportError::ReceiptAuthentication
+        );
+        for (field, value) in [
+            ("guest", json!("other-guest")),
+            ("incarnation", json!("other-boot")),
+            ("owner", json!("other-owner")),
+            ("owner_session", json!("other-session")),
+            ("media_session", json!("other-media")),
+            ("generation", json!(3)),
+            ("geometry_generation", json!(5)),
+            ("op_id", json!("other-operation")),
+            ("version", json!(2)),
+            ("provenance", json!("untrusted")),
+        ] {
+            let mut altered = serde_json::to_value(&receipt).unwrap();
+            altered["claims"][field] = value;
+            assert_eq!(
+                verify_error(issuer.verify_json(&serde_json::to_vec(&altered).unwrap(), &expected)),
+                TransportError::ReceiptAuthentication
+            );
+        }
+        for field in ["unexpected", "scheme", "issuer", "authentication"] {
+            let mut altered = serde_json::to_value(&receipt).unwrap();
+            altered[field] = match field {
+                "authentication" => json!(vec![0; 32]),
+                _ => json!("altered"),
+            };
+            assert_eq!(
+                verify_error(issuer.verify_json(&serde_json::to_vec(&altered).unwrap(), &expected)),
+                TransportError::ReceiptAuthentication
+            );
+        }
+        let mut unknown = serde_json::to_value(&receipt).unwrap();
+        unknown["claims"]["extra"] = json!(true);
+        assert_eq!(
+            verify_error(issuer.verify_json(&serde_json::to_vec(&unknown).unwrap(), &expected)),
+            TransportError::ReceiptAuthentication
+        );
+        let mut wrong_expected = expected.clone();
+        wrong_expected.owner.session = "other-session".into();
+        assert_eq!(
+            verify_error(issuer.verify_json(&bytes, &wrong_expected)),
+            TransportError::ReceiptAuthentication
+        );
+        let mut wrong_expected = expected.clone();
+        wrong_expected.binding.guest.incarnation = "other-boot".into();
+        assert_eq!(
+            verify_error(issuer.verify_json(&bytes, &wrong_expected)),
+            TransportError::ReceiptAuthentication
+        );
+        // JSON key ordering/whitespace is immaterial: the verifier authenticates
+        // the same typed canonical bytes, not unauthenticated wire formatting.
+        let pretty = serde_json::to_vec_pretty(&serde_json::to_value(&receipt).unwrap()).unwrap();
+        issuer.verify_json(&pretty, &expected).unwrap();
+    }
+    #[test]
+    fn explicit_key_minimum_and_receipt_semantics_are_checked() {
+        assert!(matches!(
+            TrustedReceiptKey::from_trusted_startup(vec![0x0b; 31]),
+            Err(TransportError::ReceiptUnavailable)
+        ));
+        let issuer = crypto_issuer("test-server", PUBLIC_TEST_KEY.to_vec());
+        let expected = expected_dispatch();
+        let claims = ReceiptClaims {
+            version: 1,
+            provenance: RECEIPT_PROVENANCE.into(),
+            guest: expected.binding.guest.canonical_guest.clone(),
+            incarnation: expected.binding.guest.incarnation.clone(),
+            owner: expected.owner.owner.clone(),
+            owner_session: expected.owner.session.clone(),
+            media_session: expected.binding.media_session.clone(),
+            generation: 2,
+            geometry_generation: 4,
+            op_id: expected.op_id.clone(),
+            handle: expected.handle.clone(),
+            outcome: ReceiptOutcome::Dispatched,
+            first_sequence: Some(1),
+            through_sequence: Some(1),
+            event_count: 1,
+            deadline_unix_ms: None,
+            drained: false,
+            synchronized: false,
+            available: false,
+        };
+        let signed = issuer.issue(claims.clone()).unwrap();
+        // Independent Python stdlib HMAC-SHA256 vector for the fixed public
+        // key and canonical version/domain/issuer/claims bytes above.
+        let tag = signed
+            .authentication
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            tag,
+            "e6664769fcecddfc38d79551c61e182bc3b77eedfe72a5787d435db582ab587c"
+        );
+        let mut invalid = claims.clone();
+        invalid.through_sequence = Some(3);
+        assert_eq!(
+            error(issuer.issue(invalid)),
+            TransportError::ReceiptAuthentication
+        );
+        let mut invalid = claims.clone();
+        invalid.available = true;
+        assert_eq!(
+            error(issuer.issue(invalid)),
+            TransportError::ReceiptAuthentication
+        );
+        let mut invalid = claims;
+        invalid.provenance = "fixture".into();
+        assert_eq!(
+            error(issuer.issue(invalid)),
+            TransportError::ReceiptAuthentication
+        );
     }
 }
