@@ -554,6 +554,8 @@ pub(crate) fn fake_motion(
     let x = x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
     let y = y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
     conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0)
+        .map_err(failed)?
+        .check()
         .map_err(failed)?;
     Ok(())
 }
@@ -570,6 +572,8 @@ pub(crate) fn fake_button(
         BUTTON_RELEASE_EVENT
     };
     conn.xtest_fake_input(kind, button, 0, root, 0, 0, 0)
+        .map_err(failed)?
+        .check()
         .map_err(failed)?;
     Ok(())
 }
@@ -586,6 +590,8 @@ pub(crate) fn fake_key(
         KEY_RELEASE_EVENT
     };
     conn.xtest_fake_input(kind, keycode, 0, root, 0, 0, 0)
+        .map_err(failed)?
+        .check()
         .map_err(failed)?;
     Ok(())
 }

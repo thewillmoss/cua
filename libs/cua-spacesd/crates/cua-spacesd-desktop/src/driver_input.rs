@@ -244,6 +244,69 @@ impl InteractiveInputLease for LinuxLease {
             .map_err(interactive_error)
     }
 
+    fn dispatch_authorized(
+        &self,
+        batch: &InteractiveInputBatch,
+        permit: &cua_spacesd_provider_api::input_authority::InputDispatchPermit,
+    ) -> Result<InteractiveInputOutcome, ProviderError> {
+        use platform_linux::input::interactive::NativeInputDispatchGuard;
+        if !self.0.authorized_input_supported() {
+            return Err(unsupported_input(
+                "authorized X11 background input is unsupported",
+            ));
+        }
+        use std::cell::RefCell;
+        struct Guard<'a> {
+            permit: &'a cua_spacesd_provider_api::input_authority::InputDispatchPermit,
+            refusal: RefCell<Option<ProviderError>>,
+        }
+        impl NativeInputDispatchGuard<drv::TargetedInputError> for Guard<'_> {
+            fn with_native_event(
+                &self,
+                operation: &mut dyn FnMut() -> Result<(), drv::TargetedInputError>,
+            ) -> Result<(), drv::TargetedInputError> {
+                if let Err(error) = self.permit.check_event() {
+                    let message = error.to_string();
+                    *self.refusal.borrow_mut() = Some(ProviderError::new(
+                        ProviderErrorCode::PermissionDenied,
+                        message.clone(),
+                    ));
+                    return Err(drv::TargetedInputError::DeliveryFailed(message));
+                }
+                operation()
+            }
+        }
+        let guard = Guard {
+            permit,
+            refusal: RefCell::new(None),
+        };
+        let result = self.0.dispatch_authorized(&driver_batch(batch)?, &guard);
+        if let Some(error) = guard.refusal.into_inner() {
+            return Err(error);
+        }
+        result.map(outcome).map_err(interactive_error)
+    }
+
+    fn release_all_checked(
+        &self,
+    ) -> Result<cua_spacesd_provider_api::CheckedInputCleanup, ProviderError> {
+        let supported = self.0.authorized_input_supported();
+        let receipt = self.0.release_all_checked();
+        if !supported {
+            return Err(unsupported_input(
+                "checked X11 background cleanup is unsupported",
+            ));
+        }
+        receipt
+            .map(|receipt| cua_spacesd_provider_api::CheckedInputCleanup {
+                released_keys: receipt.released_keys,
+                released_buttons: receipt.released_buttons,
+                drained: receipt.drained,
+                synchronized: receipt.synchronized,
+            })
+            .map_err(interactive_error)
+    }
+
     fn release_all(&self) {
         self.0.release_all();
     }

@@ -3511,7 +3511,7 @@ pub fn send_type_text_xtest(text: &str) -> Result<()> {
     // Round-trip so the server delivers the final character's key events before
     // this short-lived connection drops (see send_key_xtest — keyboard XTEST
     // events queued on a connection that closes immediately can be lost).
-    let _ = conn.get_input_focus()?.reply();
+    conn.get_input_focus()?.reply()?;
     Ok(())
 }
 
@@ -4139,10 +4139,35 @@ pub(crate) struct RemappedKeycode<'a> {
     keycode: u8,
     keysyms_per_keycode: u8,
     original_keysyms: Vec<u32>,
+    restored: bool,
+}
+
+impl RemappedKeycode<'_> {
+    /// Checked restoration for owned interactive input. Drop remains only a
+    /// fallback when explicit cleanup fails or a legacy caller abandons a tap.
+    pub(crate) fn restore_checked(&mut self) -> Result<()> {
+        if self.restored {
+            return Ok(());
+        }
+        self.conn
+            .change_keyboard_mapping(
+                1,
+                self.keycode,
+                self.keysyms_per_keycode,
+                &self.original_keysyms,
+            )?
+            .check()?;
+        self.conn.get_input_focus()?.reply()?;
+        self.restored = true;
+        Ok(())
+    }
 }
 
 impl Drop for RemappedKeycode<'_> {
     fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
         // Best-effort restore: re-install the original keysyms for this keycode
         // and flush. Errors are swallowed deliberately — Drop must not panic in
         // the daemon, and the worst case of a failed restore is a single spare
@@ -4189,7 +4214,8 @@ fn remap_spare_keycode<'a>(
     let idx = (spare as usize - 8) * per;
     let original_keysyms = mapping.keysyms[idx..idx + per].to_vec();
     let new_keysyms = vec![keysym; per];
-    conn.change_keyboard_mapping(1, spare, per as u8, &new_keysyms)?;
+    conn.change_keyboard_mapping(1, spare, per as u8, &new_keysyms)?
+        .check()?;
     // Round-trip so the server has installed the new mapping before we emit the
     // key event against it.
     let _ = conn.get_input_focus()?.reply();
@@ -4199,6 +4225,7 @@ fn remap_spare_keycode<'a>(
         keycode: spare,
         keysyms_per_keycode: per as u8,
         original_keysyms,
+        restored: false,
     })
 }
 
