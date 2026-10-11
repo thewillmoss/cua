@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+cua-spacesd-provider-api = { path = "../cua-spacesd-provider-api" }
 cua-proto = { path = "../../../cua/crates/cua-proto" }
 # Sealed delivery to a pinned machine key (S1): this guest's own keypair
 # and the replay guard for unsealing.

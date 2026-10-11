@@ -31,15 +31,18 @@ use cua_proto::env::v1::{
     SignalProcessRequest, SignalProcessResponse, StartProcessRequest, StartProcessResponse,
     StreamInputRequest, StreamInputResponse,
 };
+use cua_spacesd_provider_api::input_authority::{
+    AdmissionKind, AuthorityError, InputDispatchPermit, NativeInputAuthority, PermitEventError,
+};
 use futures_util::Stream;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::config::{MAX_CHUNK_BYTES, MAX_SCROLLBACK_BYTES};
 use crate::context::ServerContext;
-use crate::error::{status, StatusBuilder};
+use crate::error::{StatusBuilder, status};
 use crate::util::{duration, timestamp};
 
 use ring::{OutKind, Output};
@@ -76,6 +79,7 @@ pub struct ProcessEntry {
     started_at: SystemTime,
     output: Arc<Output>,
     input: tokio::sync::Mutex<InputState>,
+    input_authority: Arc<NativeInputAuthority>,
     end: Mutex<Option<(ProcessEnd, Instant)>>,
     attached: AtomicU32,
     timed_out: AtomicBool,
@@ -207,13 +211,44 @@ pub struct ProcessManager {
     ctx: ServerContext,
     entries: Mutex<Vec<Arc<ProcessEntry>>>,
     next_id: AtomicU64,
+    input_authority: Arc<NativeInputAuthority>,
+    // Leader exit does not prove escaped descendants are quiescent. Keep these
+    // admissions beyond entry retention, eviction and same-tag reuse. A future
+    // containment verifier may explicitly release them; never infer from wait().
+    process_admissions: Mutex<Vec<InputDispatchPermit>>,
+}
+
+impl Drop for ProcessManager {
+    fn drop(&mut self) {
+        // Dropping the manager cannot establish descendant quiescence either.
+        // Preserve orphan admissions in the shared authority until a real
+        // containment/reconciliation path exists, even across manager teardown.
+        let admissions = self
+            .process_admissions
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for permit in admissions.drain(..) {
+            std::mem::forget(permit);
+        }
+    }
 }
 
 impl ProcessManager {
     /// Creates the manager and its retention sweeper.
     pub fn new(ctx: ServerContext) -> Arc<Self> {
+        Self::new_with_input_authority(ctx, NativeInputAuthority::disabled())
+    }
+
+    /// Configure the same local authority used by native input dispatch.
+    /// An enabled authority starts Unknown until trusted reconciliation succeeds.
+    pub fn new_with_input_authority(
+        ctx: ServerContext,
+        input_authority: Arc<NativeInputAuthority>,
+    ) -> Arc<Self> {
         let manager = Arc::new(Self {
             ctx,
+            input_authority,
+            process_admissions: Mutex::new(Vec::new()),
             entries: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
         });
@@ -410,7 +445,15 @@ impl ProcessManager {
             n => n.min(MAX_SCROLLBACK_BYTES),
         };
 
+        let admission = self
+            .input_authority
+            .reserve(AdmissionKind::Unclassified)
+            .map_err(admission_status)?;
         let mut entries = self.entries.lock().expect("registry lock");
+        // Classification cannot trust a user-controlled tag, UID or command.
+        // Enabled instances deny unclassified executable activity; disabled
+        // legacy instances still register every successful process lifetime.
+        let permit = admission.into_permit().map_err(admission_status)?;
         if !request.tag.is_empty() {
             if let Some(existing) = entries.iter().find(|e| e.tag == request.tag) {
                 if existing.running() {
@@ -437,11 +480,15 @@ impl ProcessManager {
                 ..Default::default()
             }));
         }
-        let spawned = if spec.pty.is_some() {
-            spawn::spawn_pty(&spec)
-        } else {
-            spawn::spawn_pipes(&spec)
-        };
+        let spawned = permit
+            .with_event(|| {
+                Ok::<_, Status>(if spec.pty.is_some() {
+                    spawn::spawn_pty(&spec)
+                } else {
+                    spawn::spawn_pipes(&spec)
+                })
+            })
+            .map_err(event_status)?;
         let spawned = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -457,6 +504,12 @@ impl ProcessManager {
                 }));
             }
         };
+        // From this point a child exists; retention is conservative even if
+        // subsequent setup fails. OS process groups alone cannot contain it.
+        self.process_admissions
+            .lock()
+            .expect("admissions lock")
+            .push(permit);
         let Spawned {
             child,
             pid,
@@ -479,6 +532,7 @@ impl ProcessManager {
             pty: pty.clone(),
             started_at: SystemTime::now(),
             output: Arc::new(Output::new(scrollback)),
+            input_authority: self.input_authority.clone(),
             input: tokio::sync::Mutex::new(InputState {
                 writer,
                 sequences: HashMap::new(),
@@ -614,6 +668,7 @@ impl ProcessManager {
             pty: None,
             started_at: SystemTime::now(),
             output: Arc::new(Output::new(1024)),
+            input_authority: self.input_authority.clone(),
             input: tokio::sync::Mutex::new(InputState {
                 writer: None,
                 sequences: HashMap::new(),
@@ -651,9 +706,25 @@ async fn pump(
     }
 }
 
+async fn signal_authorized(
+    entry: &ProcessEntry,
+    signal: Signal,
+    group: bool,
+) -> Result<(), Status> {
+    let admission = entry
+        .input_authority
+        .reserve(AdmissionKind::NativeInput)
+        .map_err(admission_status)?;
+    let _execution = entry.input.lock().await;
+    let permit = admission.into_permit().map_err(admission_status)?;
+    permit
+        .with_event(|| Ok::<_, Status>(entry.send_signal(signal, group)))
+        .map_err(event_status)?
+}
+
 /// SIGTERM to the group, then SIGKILL after [`KILL_GRACE`].
 async fn terminate(entry: Arc<ProcessEntry>) {
-    if entry.send_signal(Signal::Term, true).is_err() {
+    if signal_authorized(&entry, Signal::Term, true).await.is_err() {
         return;
     }
     let mut progress = entry.output.subscribe();
@@ -666,7 +737,7 @@ async fn terminate(entry: Arc<ProcessEntry>) {
     })
     .await;
     if exited.is_err() || entry.running() {
-        let _ = entry.send_signal(Signal::Kill, true);
+        let _ = signal_authorized(&entry, Signal::Kill, true).await;
     }
 }
 
@@ -795,6 +866,77 @@ fn keepalive_interval<T>(
         .max(Duration::from_millis(100))
 }
 
+fn admission_status(error: AuthorityError) -> Status {
+    status(
+        Code::FailedPrecondition,
+        ErrorReason::Unspecified,
+        format!("native input admission refused: {error}"),
+    )
+}
+
+fn event_status<E: std::fmt::Display>(error: PermitEventError<E>) -> Status {
+    match error {
+        PermitEventError::Authority(error) => admission_status(error),
+        PermitEventError::Native(error) => crate::error::internal(error.to_string()),
+    }
+}
+
+// Recheck admission at each native pipe/PTY poll after the execution lock.
+// The reservation stays live across awaits so cleanup cannot claim availability.
+async fn write_authorized(
+    writer: &mut Box<dyn AsyncWrite + Send + Unpin>,
+    bytes: &[u8],
+    permit: &InputDispatchPermit,
+    flush: bool,
+) -> Result<(), Status> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let written = std::future::poll_fn(|cx| {
+            match permit.with_event(|| {
+                Ok::<_, Status>(Pin::new(&mut **writer).poll_write(cx, &bytes[offset..]))
+            }) {
+                Ok(poll) => poll.map(|r| {
+                    r.map_err(|e| {
+                        status(
+                            Code::FailedPrecondition,
+                            ErrorReason::DeliveryFailed,
+                            format!("write: {e}"),
+                        )
+                    })
+                }),
+                Err(error) => std::task::Poll::Ready(Err(event_status(error))),
+            }
+        })
+        .await?;
+        if written == 0 {
+            return Err(status(
+                Code::FailedPrecondition,
+                ErrorReason::DeliveryFailed,
+                "write returned zero",
+            ));
+        }
+        offset += written;
+    }
+    if !flush {
+        return Ok(());
+    }
+    std::future::poll_fn(|cx| {
+        match permit.with_event(|| Ok::<_, Status>(Pin::new(&mut **writer).poll_flush(cx))) {
+            Ok(poll) => poll.map(|r| {
+                r.map_err(|e| {
+                    status(
+                        Code::FailedPrecondition,
+                        ErrorReason::DeliveryFailed,
+                        format!("flush: {e}"),
+                    )
+                })
+            }),
+            Err(error) => std::task::Poll::Ready(Err(event_status(error))),
+        }
+    })
+    .await
+}
+
 /// Writes one input chunk, enforcing sequence rules.
 async fn apply_input(
     entry: &ProcessEntry,
@@ -826,14 +968,19 @@ async fn apply_input(
         )
         .build());
     }
+    let admission = entry
+        .input_authority
+        .reserve(AdmissionKind::NativeInput)
+        .map_err(admission_status)?;
     let mut state = entry.input.lock().await;
+    let permit = admission.into_permit().map_err(admission_status)?;
     if sequence != 0 {
         match state.sequences.get(writer_id).copied() {
             Some(last) if sequence <= last => {
                 return Ok(SendInputResponse {
                     applied_sequence: last,
                     duplicate: true,
-                })
+                });
             }
             Some(last) if sequence != last + 1 => {
                 return Err(StatusBuilder::new(
@@ -842,7 +989,7 @@ async fn apply_input(
                     format!("expected sequence {}, got {sequence}", last + 1),
                 )
                 .meta("expected_sequence", last + 1)
-                .build())
+                .build());
             }
             _ => {}
         }
@@ -858,17 +1005,7 @@ async fn apply_input(
             },
         ));
     };
-    writer
-        .write_all(bytes)
-        .await
-        .and(writer.flush().await)
-        .map_err(|e| {
-            status(
-                Code::FailedPrecondition,
-                ErrorReason::DeliveryFailed,
-                format!("write: {e}"),
-            )
-        })?;
+    write_authorized(writer, bytes, &permit, true).await?;
     if sequence != 0 {
         state.sequences.insert(writer_id.to_owned(), sequence);
     }
@@ -1007,7 +1144,7 @@ impl ProcessService for ProcessServiceImpl {
                 }
                 Some(StreamInputMessage::Keepalive(_)) | None => {}
                 Some(StreamInputMessage::Process(_)) => {
-                    return Err(crate::error::invalid("`process` may only be set once"))
+                    return Err(crate::error::invalid("`process` may only be set once"));
                 }
             }
         }
@@ -1026,7 +1163,7 @@ impl ProcessService for ProcessServiceImpl {
             .ok()
             .filter(|s| *s != Signal::Unspecified)
             .ok_or_else(|| crate::error::invalid("unknown or unspecified signal"))?;
-        entry.send_signal(signal, body.process_group)?;
+        signal_authorized(&entry, signal, body.process_group).await?;
         Ok(Response::new(SignalProcessResponse {}))
     }
 
@@ -1036,19 +1173,28 @@ impl ProcessService for ProcessServiceImpl {
     ) -> Result<Response<CloseStdinResponse>, Status> {
         let body = request.into_inner();
         let entry = self.manager.select(body.process.as_ref())?;
+        let admission = entry
+            .input_authority
+            .reserve(AdmissionKind::NativeInput)
+            .map_err(admission_status)?;
         let mut state = entry.input.lock().await;
+        let permit = admission.into_permit().map_err(admission_status)?;
         if entry.pty.is_some() {
             if let Some(writer) = state.writer.as_mut() {
                 // VEOF (Ctrl-D) at the start of a line ends input in canonical
                 // mode; Windows consoles take Ctrl-Z then Enter.
                 let eof: &[u8] = if cfg!(windows) { b"\x1a\r" } else { b"\x04" };
-                writer
-                    .write_all(eof)
-                    .await
-                    .map_err(|e| crate::error::internal(format!("write EOF: {e}")))?;
+                write_authorized(writer, eof, &permit, false).await?;
             }
         } else if let Some(mut writer) = state.writer.take() {
-            let _ = writer.shutdown().await;
+            std::future::poll_fn(|cx| {
+                match permit.with_event(|| Ok::<_, Status>(Pin::new(&mut writer).poll_shutdown(cx)))
+                {
+                    Ok(poll) => poll.map(|_| Ok(())),
+                    Err(error) => std::task::Poll::Ready(Err(event_status(error))),
+                }
+            })
+            .await?;
         }
         Ok(Response::new(CloseStdinResponse {}))
     }
@@ -1072,13 +1218,22 @@ impl ProcessService for ProcessServiceImpl {
         if size.cols == 0 || size.rows == 0 {
             return Err(crate::error::invalid("cols and rows must be at least 1"));
         }
-        master
-            .resize(
-                size.cols.min(u16::MAX as u32) as u16,
-                size.rows.min(u16::MAX as u32) as u16,
-                size.pixel_width.min(u16::MAX as u32) as u16,
-                size.pixel_height.min(u16::MAX as u32) as u16,
-            )
+        let admission = entry
+            .input_authority
+            .reserve(AdmissionKind::NativeInput)
+            .map_err(admission_status)?;
+        let _execution = entry.input.lock().await;
+        let permit = admission.into_permit().map_err(admission_status)?;
+        permit
+            .with_event(|| {
+                Ok::<_, Status>(master.resize(
+                    size.cols.min(u16::MAX as u32) as u16,
+                    size.rows.min(u16::MAX as u32) as u16,
+                    size.pixel_width.min(u16::MAX as u32) as u16,
+                    size.pixel_height.min(u16::MAX as u32) as u16,
+                ))
+            })
+            .map_err(event_status)?
             .map_err(|e| crate::error::internal(format!("resize: {e}")))?;
         Ok(Response::new(ResizePtyResponse {}))
     }
@@ -1097,6 +1252,67 @@ mod tests {
         ProcessSelector {
             selector: Some(Selector::Pid(pid)),
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_authority_refuses_stdin_without_sequence_or_output_mutation() {
+        use cua_spacesd_provider_api::input_authority::{
+            DenySessionVerifier, GuestIdentity, SystemAuthorityClock,
+        };
+        let authority = NativeInputAuthority::enabled(
+            GuestIdentity {
+                canonical_guest: "disposable-test".into(),
+                incarnation: "1".into(),
+            },
+            "test".into(),
+            Arc::new(DenySessionVerifier),
+            Arc::new(SystemAuthorityClock::default()),
+        )
+        .unwrap();
+        let manager = ProcessManager::new_with_input_authority(
+            ServerContext::new(ServerConfig::default(), None),
+            authority,
+        );
+        let entry = manager.insert_for_test(1, "refused", None);
+        let (writer, mut reader) = tokio::io::duplex(16);
+        entry.input.lock().await.writer = Some(Box::new(writer));
+        let input = cua_proto::env::v1::ProcessInput {
+            input: Some(Input::Stdin(b"forbidden".to_vec())),
+        };
+        let error = apply_input(&entry, Some(&input), 1, "writer")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert_eq!(error.message(), "native input admission refused: Unknown");
+        assert!(entry.input.lock().await.sequences.is_empty());
+        let mut byte = [0];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), reader.read(&mut byte))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn process_admission_survives_entry_retention() {
+        let manager = manager();
+        let permit = manager
+            .input_authority
+            .reserve(AdmissionKind::Unclassified)
+            .unwrap()
+            .into_permit()
+            .unwrap();
+        manager.process_admissions.lock().unwrap().push(permit);
+        for n in 0..=RETENTION_MIN_COUNT {
+            manager.insert_for_test(
+                n as u32 + 1,
+                "old",
+                Some(RETENTION_MIN_AGE + Duration::from_secs(1)),
+            );
+        }
+        manager.sweep();
+        assert_eq!(manager.entries.lock().unwrap().len(), RETENTION_MIN_COUNT);
+        assert_eq!(manager.process_admissions.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
