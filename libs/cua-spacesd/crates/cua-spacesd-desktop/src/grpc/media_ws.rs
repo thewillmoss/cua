@@ -14,10 +14,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use cua_media_protocol::v2::{
     self, close_code, decode_client_text, encode_server_text, ErrorCode, ServerMessage,
@@ -31,7 +31,41 @@ use cua_spacesd_server::{TicketError, TicketScope};
 pub(crate) fn router(state: Arc<DesktopState>) -> Router {
     Router::new()
         .route(cua_proto::metadata::MEDIA_WS_PATH, get(upgrade))
+        .route("/native/input", post(native_input))
+        .layer(DefaultBodyLimit::max(4096))
         .with_state(state)
+}
+
+/// Existing private server path; root bearer admits transport only, NOT owner
+/// identity. The body still requires independent active-session verification.
+async fn native_input(
+    State(state): State<Arc<DesktopState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !state.ctx.auth().has_token() || !state.ctx.auth().check_headers(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "native input transport authentication required",
+        )
+            .into_response();
+    }
+    let transport = state
+        .owner_transport
+        .lock()
+        .ok()
+        .and_then(|value| value.clone());
+    let Some(transport) = transport else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "native owner verifier and receipt issuer unavailable",
+        )
+            .into_response();
+    };
+    match transport.handle_json(&body).await {
+        Ok(receipt) => axum::Json(receipt).into_response(),
+        Err(_) => (StatusCode::FORBIDDEN, "native input unavailable or refused").into_response(),
+    }
 }
 
 async fn upgrade(

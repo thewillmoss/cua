@@ -88,6 +88,9 @@ pub(crate) struct DesktopState {
     pub activity: Arc<cua_spacesd_session::input_activity::InputActivity>,
     /// The presence cursor-shape prober, when a backend is installed.
     pub prober: Mutex<Option<Arc<cursor_shape::ShapeProber>>>,
+    /// Trusted startup-only ownership byte transport. Never inferred from UID/root token.
+    pub owner_transport:
+        Mutex<Option<Arc<cua_spacesd_session::input_transport::NativeInputTransport>>>,
 }
 
 /// Keep at least this many screenshot ids (computer.proto).
@@ -157,8 +160,25 @@ impl DesktopServiceProvider {
                 quic: Mutex::new(None),
                 activity: cua_spacesd_session::input_activity::global().clone(),
                 prober: Mutex::new(None),
+                owner_transport: Mutex::new(None),
             }),
         }
+    }
+
+    /// Source-only startup seam. A signer and fresh session verifier must be
+    /// independently configured before this handler can mutate native state.
+    pub fn with_native_input_transport(
+        self,
+        transport: Arc<cua_spacesd_session::input_transport::NativeInputTransport>,
+    ) -> Result<Self, cua_spacesd_provider_api::input_authority::AuthorityError> {
+        let configured = cua_spacesd_provider_api::input_authority::process_authority();
+        if !Arc::ptr_eq(transport.input_activity(), &self.state.activity)
+            || !Arc::ptr_eq(configured, self.state.activity.authority())
+        {
+            return Err(cua_spacesd_provider_api::input_authority::AuthorityError::InvalidBinding);
+        }
+        *self.state.owner_transport.lock().unwrap() = Some(transport);
+        Ok(self)
     }
 
     /// Compute presence cursor shapes with `backend` (the platform's on a
@@ -445,7 +465,7 @@ impl ServiceProvider for DesktopServiceProvider {
     }
 
     fn http_paths(&self) -> Vec<&'static str> {
-        vec![cua_proto::metadata::MEDIA_WS_PATH]
+        vec![cua_proto::metadata::MEDIA_WS_PATH, "/native/input"]
     }
 
     fn displays(&self) -> Vec<Display> {

@@ -526,6 +526,10 @@ pub struct NativeInputTransport {
     ledger: Mutex<Ledger>,
 }
 impl NativeInputTransport {
+    /// Read-only binding for trusted startup consistency checks.
+    pub fn input_activity(&self) -> &Arc<InputActivity> {
+        &self.activity
+    }
     pub fn new(
         activity: Arc<InputActivity>,
         sessions: Arc<dyn RegisteredNativeSessions>,
