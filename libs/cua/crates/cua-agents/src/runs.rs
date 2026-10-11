@@ -386,6 +386,24 @@ pub fn classify(state: &Value, alive: Option<bool>) -> (RunStatus, String, Strin
 }
 
 impl Agents {
+    /// Require authoritative guest admission before any process, file, inbox or
+    /// runner mutation. This protocol version has no native admission RPC.
+    /// Refuse before even home discovery; status files are not authority and a
+    /// local SDK lock cannot protect guest-side dequeue or independent clients.
+    pub async fn new_with_native_input_admission(_guest: SpacesdClient) -> Result<Agents> {
+        Err(Error::Unsupported(
+            "native guest agent admission is unavailable in this protocol version".into(),
+        ))
+    }
+
+    /// Existing handles cannot be upgraded to authoritative native admission
+    /// until the guest protocol supplies lifetime reservations and dequeue gates.
+    pub fn require_native_input_admission(self) -> Result<Self> {
+        Err(Error::Unsupported(
+            "native guest agent admission is unavailable in this protocol version".into(),
+        ))
+    }
+
     /// Agent runs over `guest`. Reads the guest user's home once and finds
     /// the guest's own MCP endpoint (handed to every run unless it opts
     /// out), authenticated with `guest`'s token.

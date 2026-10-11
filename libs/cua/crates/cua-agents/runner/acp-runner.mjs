@@ -35,6 +35,14 @@ try {
 } catch {}
 const secretValues = Object.values(secrets).filter((v) => typeof v === "string" && v.length >= 8);
 
+// The current runner has no authenticated native admission transport. Never
+// claim state.json or a local queue lock protects agent spawn/inbox dequeue.
+// Fail before state writes, child spawn or inbox mutation when admission is
+// explicitly required; an actual lifetime reservation RPC must replace this.
+if (cfg.requireNativeInputAdmission === true) {
+  throw new Error("Unsupported: native guest agent admission is unavailable in this protocol version");
+}
+
 // ---- durable state ---------------------------------------------------------
 
 let seq = 0;
