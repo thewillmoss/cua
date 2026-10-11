@@ -600,6 +600,28 @@ struct Ledger {
     entries: BTreeMap<String, Entry>,
     takes: BTreeSet<(String, String, String)>,
 }
+/// Construct only inside a trusted server authentication/revocation callback.
+/// These fields are selectors for an already verified ledger entry, never
+/// authentication of caller-supplied JSON, UID, Principal or root token.
+/// This seam installs no callback, broker, timer, watchdog or network endpoint.
+pub struct TrustedSessionRevocation {
+    owner: OwnerSession,
+    binding: LeaseBinding,
+    generation: u64,
+}
+impl TrustedSessionRevocation {
+    pub fn from_trusted_auth_callback(
+        owner: OwnerSession,
+        binding: LeaseBinding,
+        generation: u64,
+    ) -> Self {
+        Self {
+            owner,
+            binding,
+            generation,
+        }
+    }
+}
 pub struct NativeInputTransport {
     activity: Arc<InputActivity>,
     sessions: Arc<dyn RegisteredNativeSessions>,
@@ -618,6 +640,60 @@ impl NativeInputTransport {
             issuer,
             ledger: Mutex::new(Ledger::default()),
         }
+    }
+    /// Trusted logout/expiry/watchdog source seam. Exact incarnation, owner
+    /// session, media, geometry and generation must match the stored verified
+    /// entry. Cleanup runs even after proof expiry/cutoff or signer unavailability;
+    /// no unsigned availability result is exported when signing is unavailable.
+    /// Startup must wire an authenticated callback separately; none is automatic.
+    pub async fn revoke_from_trusted_callback(
+        &self,
+        revocation: TrustedSessionRevocation,
+        op_id: &str,
+    ) -> Result<Option<SignedReceipt>, TransportError> {
+        validate_header(1, op_id)?;
+        let selected = {
+            let mut ledger = self.ledger.lock().map_err(|_| TransportError::Poisoned)?;
+            let found = ledger.entries.iter_mut().find(|(_, entry)| {
+                !entry.closed
+                    && entry.owner == revocation.owner
+                    && entry.binding == revocation.binding
+                    && entry.generation == revocation.generation
+            });
+            match found {
+                None => None,
+                Some((handle, entry)) => {
+                    entry.closed = true;
+                    Some((handle.clone(), entry.clone()))
+                }
+            }
+        };
+        let Some((handle, entry)) = selected else {
+            return Ok(None);
+        };
+        let cleanup = self
+            .activity
+            .cleanup_generation(entry.generation, || entry.native.release_all_checked())
+            .await;
+        let mut receipt = claims(&entry, &handle, op_id, ReceiptOutcome::CleanupUnknown);
+        match cleanup {
+            Ok(cleanup) => {
+                receipt.generation = cleanup.generation;
+                receipt.outcome = ReceiptOutcome::Released;
+                receipt.drained = true;
+                receipt.synchronized = true;
+                receipt.available = cleanup.available;
+            }
+            Err(AuthorityError::CleanupFailed) => {
+                receipt.generation = entry
+                    .generation
+                    .checked_add(1)
+                    .ok_or(TransportError::Sequence)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.issuer.ready()?;
+        self.issuer.issue(receipt).map(Some)
     }
     /// Executes actual native payload through InputActivity and the native lease.
     /// All ledger locks are short; no lock is held across provider calls or awaits.
@@ -864,10 +940,10 @@ impl NativeInputTransport {
         // Only one operation may reserve a handle until its authenticated
         // result is known. Reservation order cannot race execution-lock order.
         // Cancellation or failed admission intentionally leaves this latched.
-        if entry.in_flight {
+        if batch.is_some() && entry.in_flight {
             return Err(TransportError::InFlight);
         }
-        if entry.operations.len() >= MAX_OPERATIONS {
+        if batch.is_some() && entry.operations.len() >= MAX_OPERATIONS {
             return Err(TransportError::Capacity);
         }
         if let Some(batch) = batch {
@@ -885,6 +961,11 @@ impl NativeInputTransport {
         }
         // Burn the opID before native delivery: an uncertain/lost ack never
         // authorizes duplicate injection. Retain no text, events or payload hash.
+        if batch.is_none() {
+            // Exact owner Release fences independently of an input waiting or
+            // executing. The authority fences before awaiting execution drain.
+            entry.closed = true;
+        }
         entry.in_flight = true;
         entry.operations.insert(op_id.to_owned());
         // Use the freshly verified proof for every batch and every native event.
@@ -968,6 +1049,20 @@ mod tests {
         fail_cleanup: AtomicBool,
         partial: AtomicBool,
         revoke_on_event: Mutex<Option<Arc<AtomicBool>>>,
+        blocking: Mutex<Option<Arc<BlockedEvent>>>,
+    }
+    #[derive(Default)]
+    struct BlockedEvent {
+        entered: tokio::sync::Notify,
+        started: AtomicBool,
+        proceed: Mutex<bool>,
+        wake: std::sync::Condvar,
+    }
+    impl BlockedEvent {
+        fn unblock(&self) {
+            *self.proceed.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
     }
     impl InteractiveInputLease for FixtureNative {
         fn dispatch(
@@ -986,6 +1081,15 @@ mod tests {
                     ProviderError::new(ProviderErrorCode::Unsupported, "fixture denied")
                 })?;
                 self.events.lock().unwrap().push(event.clone());
+                if let Some(blocked) = self.blocking.lock().unwrap().as_ref() {
+                    if !blocked.started.swap(true, Ordering::SeqCst) {
+                        blocked.entered.notify_one();
+                        let mut proceed = blocked.proceed.lock().unwrap();
+                        while !*proceed {
+                            proceed = blocked.wake.wait(proceed).unwrap();
+                        }
+                    }
+                }
                 if let Some(active) = self.revoke_on_event.lock().unwrap().as_ref() {
                     active.store(false, Ordering::SeqCst);
                 }
@@ -1682,5 +1786,99 @@ mod tests {
             verify_error(issuer.verify_json(&bytes, &take_expected)),
             TransportError::ReceiptAuthentication
         );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_release_fences_blocked_batch_before_waiting_for_drain() {
+        let (transport, native, _) = fixture(Arc::new(FixtureIssuer)).await;
+        send(&transport, take()).await.unwrap();
+        let transport = Arc::new(transport);
+        let blocked = Arc::new(BlockedEvent::default());
+        *native.blocking.lock().unwrap() = Some(blocked.clone());
+        let input_transport = transport.clone();
+        let mut frame = input(1, "blocked-batch");
+        frame["batch"]["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"text_commit","text":"must not dispatch"}));
+        let input_task = tokio::spawn(async move { send(&input_transport, frame).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            blocked.entered.notified(),
+        )
+        .await
+        .unwrap();
+        let release_transport = transport.clone();
+        let release_task = tokio::spawn(async move { send(&release_transport, release(2)).await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while transport.activity.authority().generation().unwrap() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!release_task.is_finished());
+        assert_eq!(native.cleanups.load(Ordering::SeqCst), 0);
+        blocked.unblock();
+        let late_input = input_task.await.unwrap().unwrap();
+        assert_eq!(late_input.claims.outcome, ReceiptOutcome::DispatchUnknown);
+        assert!(!late_input.claims.available);
+        let released = release_task.await.unwrap().unwrap();
+        assert_eq!(released.claims.generation, 3);
+        assert_eq!(released.claims.outcome, ReceiptOutcome::Released);
+        assert!(released.claims.available && released.claims.drained);
+        assert_eq!(native.events.lock().unwrap().len(), 1);
+        assert_eq!(native.cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            error(send(&transport, input(3, "late")).await),
+            TransportError::UnknownHandle
+        );
+    }
+    #[tokio::test]
+    async fn trusted_revoke_scopes_exact_verified_identity_and_survives_logout_without_signer() {
+        let (mut transport, native, active) = fixture(Arc::new(FixtureIssuer)).await;
+        send(&transport, take()).await.unwrap();
+        let expected = expected_dispatch();
+        let mut wrong_binding = expected.binding.clone();
+        wrong_binding.guest.incarnation = "successor-boot".into();
+        let wrong = TrustedSessionRevocation::from_trusted_auth_callback(
+            expected.owner.clone(),
+            wrong_binding,
+            2,
+        );
+        assert!(transport
+            .revoke_from_trusted_callback(wrong, "wrong-boot")
+            .await
+            .unwrap()
+            .is_none());
+        let mut wrong_owner = expected.owner.clone();
+        wrong_owner.session = "another-owner-session".into();
+        let wrong = TrustedSessionRevocation::from_trusted_auth_callback(
+            wrong_owner,
+            expected.binding.clone(),
+            2,
+        );
+        assert!(transport
+            .revoke_from_trusted_callback(wrong, "wrong-owner")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(transport.activity.authority().generation().unwrap(), 2);
+        active.store(false, Ordering::SeqCst);
+        transport.issuer = Arc::new(UnavailableReceiptIssuer);
+        let exact = TrustedSessionRevocation::from_trusted_auth_callback(
+            expected.owner,
+            expected.binding,
+            2,
+        );
+        match transport
+            .revoke_from_trusted_callback(exact, "logout-revoke")
+            .await
+        {
+            Err(error) => assert_eq!(error, TransportError::ReceiptUnavailable),
+            Ok(_) => panic!("unsigned availability receipt must never be returned"),
+        }
+        assert_eq!(transport.activity.authority().generation().unwrap(), 3);
+        assert_eq!(native.cleanups.load(Ordering::SeqCst), 1);
+        assert!(transport.ledger.lock().unwrap().entries["native-1"].closed);
     }
 }
