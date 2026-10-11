@@ -612,7 +612,7 @@ impl NativeInputAuthority {
         if state.generation != expected_generation {
             return Err(AuthorityError::StaleGeneration);
         }
-        if !matches!(state.phase, Phase::Exclusive(_)) {
+        if !matches!(state.phase, Phase::Exclusive(_) | Phase::Unknown) {
             return Err(AuthorityError::NotOwner);
         }
         state.generation = state
