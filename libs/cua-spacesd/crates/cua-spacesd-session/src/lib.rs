@@ -12,6 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+#[cfg(test)]
+mod auth_prototype;
 pub mod input_activity;
 pub mod input_transport;
 pub mod media;
