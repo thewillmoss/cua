@@ -17,8 +17,7 @@ cua-media-codec = { path = "../../../cua/crates/cua-media-codec", default-featur
 tracing.workspace = true
 tokio.workspace = true
 sha2.workspace = true
-
-[dev-dependencies]
+serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
