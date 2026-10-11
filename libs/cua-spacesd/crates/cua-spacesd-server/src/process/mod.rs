@@ -42,7 +42,7 @@ use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::config::{MAX_CHUNK_BYTES, MAX_SCROLLBACK_BYTES};
 use crate::context::ServerContext;
-use crate::error::{StatusBuilder, status};
+use crate::error::{status, StatusBuilder};
 use crate::util::{duration, timestamp};
 
 use ring::{OutKind, Output};
@@ -236,7 +236,10 @@ impl Drop for ProcessManager {
 impl ProcessManager {
     /// Creates the manager and its retention sweeper.
     pub fn new(ctx: ServerContext) -> Arc<Self> {
-        Self::new_with_input_authority(ctx, NativeInputAuthority::disabled())
+        Self::new_with_input_authority(
+            ctx,
+            cua_spacesd_provider_api::input_authority::process_authority().clone(),
+        )
     }
 
     /// Configure the same local authority used by native input dispatch.

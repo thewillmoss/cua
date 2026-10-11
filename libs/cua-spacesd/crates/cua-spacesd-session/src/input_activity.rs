@@ -53,7 +53,7 @@ impl Default for InputActivity {
             lock: Arc::new(tokio::sync::Mutex::new(())),
             pending: AtomicUsize::new(0),
             last: Mutex::new(None),
-            authority: NativeInputAuthority::disabled(),
+            authority: cua_spacesd_provider_api::input_authority::process_authority().clone(),
         }
     }
 }
@@ -127,6 +127,20 @@ impl InputActivity {
     where
         F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
     {
+        let _execution = self.lock.clone().lock_owned().await;
+        self.authority.complete_cleanup(ticket, cleanup())
+    }
+
+    /// Trusted server-side revocation after auth loss, bound to the old lease.
+    pub async fn cleanup_generation<F>(
+        &self,
+        generation: u64,
+        cleanup: F,
+    ) -> Result<CleanupReceipt, AuthorityError>
+    where
+        F: FnOnce() -> Result<CheckedInputCleanup, ProviderError>,
+    {
+        let ticket = self.authority.begin_cleanup_generation(generation)?;
         let _execution = self.lock.clone().lock_owned().await;
         self.authority.complete_cleanup(ticket, cleanup())
     }
@@ -268,6 +282,15 @@ pub struct Announced {
 }
 
 impl Announced {
+    /// Admission is checked before queue/sequence mutation, then again after locking.
+    pub fn check_admission(&self) -> Result<(), AuthorityError> {
+        self.reservation
+            .as_ref()
+            .ok_or(AuthorityError::Unknown)?
+            .as_ref()
+            .map_err(|error| *error)?
+            .check_event()
+    }
     /// Where the injection leaves the pointer, when known.
     pub fn at(mut self, position: Option<(f64, f64)>) -> Self {
         self.position = position;
@@ -439,7 +462,7 @@ mod tests {
     }
     async fn enabled_fixture() -> (Arc<InputActivity>, VerifiedSession) {
         use cua_spacesd_provider_api::input_authority::{
-            GuestIdentity, LeaseBinding, PILOT_CUTOFF_UNIX_SECONDS, SessionProof,
+            GuestIdentity, LeaseBinding, SessionProof, PILOT_CUTOFF_UNIX_SECONDS,
         };
         let guest = GuestIdentity {
             canonical_guest: "guest".into(),

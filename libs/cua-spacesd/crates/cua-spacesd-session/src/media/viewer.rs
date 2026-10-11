@@ -594,8 +594,23 @@ async fn run_input_job(
         })
     };
     let result = tokio::task::spawn_blocking(move || {
-        let _guard = announced.acquire_blocking();
-        lease.dispatch(&batch)
+        let guard = announced.acquire_blocking().map_err(|error| {
+            cua_spacesd_provider_api::ProviderError::new(
+                cua_spacesd_provider_api::ProviderErrorCode::PermissionDenied,
+                error.to_string(),
+            )
+        })?;
+        guard.check_event().map_err(|error| {
+            cua_spacesd_provider_api::ProviderError::new(
+                cua_spacesd_provider_api::ProviderErrorCode::PermissionDenied,
+                error.to_string(),
+            )
+        })?;
+        if crate::input_activity::global().authority().is_disabled() {
+            lease.dispatch(&batch)
+        } else {
+            lease.dispatch_authorized(&batch, guard.dispatch_permit())
+        }
     })
     .await;
     match result {
@@ -866,7 +881,6 @@ impl Viewer {
                 });
             }
         }
-        self.input_base = Some(through + 1);
         let principal = self.session.principal().clone();
         if let Some(leases) = self.session.leases() {
             match leases.acquire(self.session.target_key(), &principal.id, &principal.name) {
@@ -906,6 +920,15 @@ impl Viewer {
         // Presence: this viewer's principal now drives the pointer; the
         // cursor-shape probe waits for (and aborts on) this injection.
         let announced = crate::input_activity::global().announce(&principal.id);
+        if let Err(error) = announced.check_admission() {
+            return Some(nack(
+                through,
+                ActionErrorCode::DeliveryFailed,
+                error.to_string(),
+            ));
+        }
+        // Reserve contiguous sequence only after authoritative admission.
+        self.input_base = Some(through + 1);
         let (done, finished) = tokio::sync::oneshot::channel();
         let job = InputJob {
             lease,
@@ -972,6 +995,16 @@ impl Viewer {
                 first_frame_sequence_after: None,
             })
         };
+        if !crate::input_activity::global().authority().is_disabled() {
+            // Legacy action providers carry no sealed owner context and may
+            // re-enter driver dispatch. Refuse rather than nest the input lock.
+            self.reply(fail(
+                ActionErrorCode::Unsupported,
+                "ownership-bound action transport unavailable",
+                None,
+            ));
+            return;
+        }
         if matches!(
             self.session.target_ref(),
             v2::MediaTargetRef::Display { .. }

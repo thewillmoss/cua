@@ -6,6 +6,8 @@
 //! Providers own native window identifiers, permission objects, and operating
 //! system resources. RCDP clients see only server-issued handles and epochs.
 
+pub mod input_authority;
+
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;

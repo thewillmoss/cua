@@ -7,11 +7,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const PILOT_CUTOFF_UNIX_SECONDS: u64 = 1_791_695_778;
 const MAX_LEASE_MS: u64 = 5_000;
+
+static PROCESS_AUTHORITY: OnceLock<Arc<NativeInputAuthority>> = OnceLock::new();
+/// Trusted startup-only registration. Never expose to untrusted RPC requests.
+pub fn configure_process_authority(
+    authority: Arc<NativeInputAuthority>,
+) -> Result<(), AuthorityError> {
+    PROCESS_AUTHORITY
+        .set(authority)
+        .map_err(|_| AuthorityError::Busy)
+}
+pub fn process_authority() -> &'static Arc<NativeInputAuthority> {
+    PROCESS_AUTHORITY.get_or_init(NativeInputAuthority::disabled)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestIdentity {
@@ -126,6 +139,15 @@ pub struct VerifiedSession {
     issuer: u64,
     owner: OwnerSession,
     proof: Arc<SessionProof>,
+}
+impl VerifiedSession {
+    /// Metadata from the trusted verifier; never exposes proof evidence.
+    pub fn owner_session(&self) -> &OwnerSession {
+        &self.owner
+    }
+    pub fn binding(&self) -> &LeaseBinding {
+        &self.proof.binding
+    }
 }
 impl fmt::Debug for VerifiedSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -566,6 +588,31 @@ impl NativeInputAuthority {
             disabled: false,
         })
     }
+    /// Trusted logout/error/watchdog cleanup bound to the affected generation.
+    /// Does not require current owner authentication, and cannot revoke a successor.
+    pub fn begin_cleanup_generation(
+        &self,
+        expected_generation: u64,
+    ) -> Result<CleanupTicket, AuthorityError> {
+        let mut state = self.state.lock().map_err(|_| AuthorityError::Poisoned)?;
+        if state.generation != expected_generation {
+            return Err(AuthorityError::StaleGeneration);
+        }
+        if !matches!(state.phase, Phase::Exclusive(_)) {
+            return Err(AuthorityError::NotOwner);
+        }
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or(AuthorityError::Unknown)?;
+        state.phase = Phase::Revoking;
+        Ok(CleanupTicket {
+            issuer: self.issuer,
+            generation: state.generation,
+            disabled: false,
+        })
+    }
+
     /// Complete only after native release, queue drain and synchronization. The
     /// closure returns structured native cleanup evidence; it cannot mint owner
     /// authority. Unsigned receipts need authenticated signing for remote use.

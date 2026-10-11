@@ -21,6 +21,7 @@ pub mod presence_quic;
 mod status;
 mod stream;
 pub mod tool_backend;
+mod tool_effects;
 mod windows;
 
 #[cfg(target_os = "linux")]
@@ -559,11 +560,7 @@ pub(crate) fn agent_cursor_event(event: &cua_driver_core::cursor_hook::CursorHoo
 
 /// Whether a driver tool injects input (so it must not overlap a probe).
 pub(crate) fn injects_input(tool: &str) -> bool {
-    const INPUT: &[&str] = &[
-        "click", "type", "press", "key", "scroll", "drag", "move", "mouse", "hotkey",
-    ];
-    let tool = tool.to_ascii_lowercase();
-    INPUT.iter().any(|word| tool.contains(word))
+    tool_effects::classify(tool) != tool_effects::Effect::Observation
 }
 
 #[tonic::async_trait]
@@ -577,15 +574,31 @@ impl cua_driver_core::server::ToolProvider for InputTools {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        match tool_effects::classify(name) {
+            tool_effects::Effect::Unknown if !self.activity.authority().is_disabled() => {
+                return Err("unclassified native operation refused".into())
+            }
+            tool_effects::Effect::Observation => {
+                return self.inner.invoke_tool(name, arguments).await
+            }
+            tool_effects::Effect::Mutation | tool_effects::Effect::Unknown => {}
+        }
         if !injects_input(name) {
             return self.inner.invoke_tool(name, arguments).await;
+        }
+        if !self.activity.authority().is_disabled() {
+            // Legacy tool providers accept no sealed per-native-step permit.
+            // A check before a long browser/gesture operation is insufficient.
+            return Err("legacy mutator lacks per-native-event authority".into());
         }
         let session = arguments["_session_id"].as_str().unwrap_or("default");
         let guard = self
             .activity
             .announce(&format!("cua-driver:{session}"))
             .acquire()
-            .await;
+            .await
+            .map_err(|error| error.to_string())?;
+        guard.check_event().map_err(|error| error.to_string())?;
         let result = self.inner.invoke_tool(name, arguments).await;
         drop(guard);
         result

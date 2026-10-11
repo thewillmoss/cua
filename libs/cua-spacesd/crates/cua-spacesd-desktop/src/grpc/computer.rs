@@ -457,6 +457,11 @@ impl ComputerService for Computer {
         &self,
         request: Request<PointerRequest>,
     ) -> Result<Response<PointerResponse>, Status> {
+        if !self.0.activity.authority().is_disabled() {
+            return Err(tonic::Status::unimplemented(
+                "legacy input lacks per-native-event permits; use ownership-bound transport",
+            ));
+        }
         let principal = caller_principal(&request);
         let request = request.into_inner();
         let target = request.target.unwrap_or_default();
@@ -556,7 +561,12 @@ impl ComputerService for Computer {
             .announce(principal.as_ref().map(|p| p.id.as_str()).unwrap_or(""))
             .at(Some(rests_at));
         let result = blocking(move || {
-            let _guard = announced.acquire_blocking();
+            let guard = announced
+                .acquire_blocking()
+                .map_err(|error| tonic::Status::permission_denied(error.to_string()))?;
+            guard
+                .check_event()
+                .map_err(|error| tonic::Status::permission_denied(error.to_string()))?;
             state
                 .backend
                 .pointer(window_for_call.as_ref(), delivery, point, &action)
@@ -582,6 +592,11 @@ impl ComputerService for Computer {
         &self,
         request: Request<KeyboardRequest>,
     ) -> Result<Response<KeyboardResponse>, Status> {
+        if !self.0.activity.authority().is_disabled() {
+            return Err(tonic::Status::unimplemented(
+                "legacy input lacks per-native-event permits; use ownership-bound transport",
+            ));
+        }
         let principal = caller_principal(&request);
         let request = request.into_inner();
         let target = request.target.unwrap_or_default();
@@ -648,7 +663,12 @@ impl ComputerService for Computer {
             .activity
             .announce(principal.as_ref().map(|p| p.id.as_str()).unwrap_or(""));
         let result = blocking(move || {
-            let _guard = announced.acquire_blocking();
+            let guard = announced
+                .acquire_blocking()
+                .map_err(|error| tonic::Status::permission_denied(error.to_string()))?;
+            guard
+                .check_event()
+                .map_err(|error| tonic::Status::permission_denied(error.to_string()))?;
             state
                 .backend
                 .keyboard(window.as_ref(), delivery, &action)

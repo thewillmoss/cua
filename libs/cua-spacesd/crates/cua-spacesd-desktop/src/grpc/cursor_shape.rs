@@ -419,13 +419,14 @@ impl Inner {
         if !self.activity.idle_for(self.config.idle_quiet) {
             return None;
         }
-        let _lock = self.activity.try_lock_pointer()?;
+        let guard = self.activity.try_lock_pointer()?;
+        guard.check_event().ok()?;
         let activity = self.activity.clone();
         match probe_by_warp(
             self.backend.as_ref(),
             target,
             self.config.probe,
-            &move || activity.pending() == 0,
+            &move || activity.pending() == 0 && guard.check_event().is_ok(),
         ) {
             ProbeOutcome::Shape(shape) => proto_shape(&shape),
             ProbeOutcome::Aborted | ProbeOutcome::Unsupported => None,
