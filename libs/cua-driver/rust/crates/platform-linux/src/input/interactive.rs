@@ -521,7 +521,36 @@ impl InteractiveInputSession {
 
     /// Legacy best-effort close. Owned input must use the checked method.
     pub fn release_all(&self) {
-        let _ = self.release_all_checked();
+        if self.is_foreground() {
+            let _ = self.release_all_checked();
+            return;
+        }
+        // Preserve legacy background release attempts without certifying the
+        // unchecked Xlib button path. The connection and held tracking stay
+        // quarantined until the session is dropped; dispatch cannot resume.
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        state.cleanup_only = true;
+        state.legacy_failure.get_or_insert_with(|| {
+            "background best-effort cleanup has no checked native evidence".into()
+        });
+        for key in state.held_keys.clone() {
+            let _ = self.key_edge(state, &key, false, &[]);
+        }
+        if let Ok(window) = self.window() {
+            for code in state.held_native_keys.iter().copied() {
+                let _ = x::background_key_event(&state.conn, state.root, window, code, false);
+            }
+        }
+        let (px, py) = state.last_point;
+        for button in state.held_buttons.clone() {
+            let _ = self.button_edge(state, px, py, button, false);
+        }
+        let _ = x::sync(&state.conn);
     }
 
     fn root_point(
