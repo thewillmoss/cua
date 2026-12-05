@@ -158,7 +158,8 @@ final class ScriptedEngine: BotEngine {
     var replies: [String] = []
     var paused = false
     var resetCount = 0
-    private var queue: [EngineUpdate] = []
+    var persistentAgents = false
+    var queue: [EngineUpdate] = []
     private var turn: UInt32 = 0
     private var seq: UInt64 = 0
 
@@ -243,6 +244,38 @@ struct StoreTests {
         if case .result(let title, _) = store.messages(for: bot.id).last?.kind {
             #expect(title == "Book the cake tasting")
         } else { Issue.record("expected a result card") }
+    }
+
+    @Test func testMessagesWhileMidTurnQueueUntilTheTurnEnds() async throws {
+        let engine = ScriptedEngine()
+        engine.replies = ["Hello.", "[[login: etsy.com]]\n[[login: github.com]]"]
+        let store = makeStore(engine)
+        let bot = await store.createBot(name: "Rue", avatar: .default(for: "Rue"), harness: .codex, placement: .local)
+        await store.pollOnce(bot.id)
+        await store.send(bot.id, "Sign in to what you need")
+        await store.pollOnce(bot.id)
+        let cards = store.pendingApprovals(for: bot.id)
+        #expect(cards.count == 2)
+        await store.send(bot.id, "One more thing")
+        let before = engine.sent.count
+        // Mid-turn: both denials wait instead of failing.
+        for c in cards { await store.decide(c.id, approve: false) }
+        #expect(engine.sent.count == before)
+        #expect(store.pendingApprovals(for: bot.id).isEmpty)
+        #expect(store.bot(bot.id)?.mood != .error)
+        await store.pollOnce(bot.id)
+        for _ in 0..<50 where engine.sent.count == before { await Task.yield() }
+        #expect(engine.sent.count == before + 1)
+        #expect(engine.sent.last!.contains("Denied: Sign in to etsy.com"))
+        #expect(engine.sent.last!.contains("Denied: Sign in to github.com"))
+    }
+
+    @Test func testOutputsNewestFirst() async throws {
+        let store = makeStore(ScriptedEngine())
+        try store.volume.write("agents/ada/outputs/a-old.md", Data("old".utf8))
+        try await Task.sleep(nanoseconds: 1_100_000_000)
+        try store.volume.write("agents/ada/outputs/z-new.md", Data("new".utf8))
+        #expect(store.outputs(for: "ada").map(\.name) == ["z-new.md", "a-old.md"])
     }
 
     @Test func testPauseRefusesWorkAndResumeRestores() async throws {
